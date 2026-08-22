@@ -212,8 +212,10 @@ private:
 
 } // namespace
 
-void checkGuardedDivides(const clang::FunctionDecl *Function, KernelSeam *Seam,
-                          const std::function<void(llvm::StringRef)> &Report) {
+void checkGuardedDivides(
+    const clang::FunctionDecl *Function, KernelSeam *Seam,
+    const std::function<void(clang::SourceLocation, llvm::StringRef)>
+        &Report) {
   if (!Function->hasBody())
     return;
   const auto *Body = clang::dyn_cast<clang::CompoundStmt>(Function->getBody());
@@ -224,17 +226,18 @@ void checkGuardedDivides(const clang::FunctionDecl *Function, KernelSeam *Seam,
   Collector.TraverseStmt(Function->getBody());
 
   for (const DivisionCollector::Found &Found : Collector.Divisions) {
+    clang::SourceLocation Loc = Found.Division->getBeginLoc();
     bool Guarded =
         hasDominatingZeroGuard(Body, Found.Division, Found.Divisor);
     if (!Guarded) {
-      Report("undetermined: division-by-a-window-admitting-zero (no "
-             "dominating guard excludes 0 from the divisor's window)");
+      Report(Loc, "undetermined: division-by-a-window-admitting-zero (no "
+                  "dominating guard excludes 0 from the divisor's window)");
       continue;
     }
 
     if (!Seam || !Seam->IsLive()) {
-      Report("undetermined: the kernel seam did not answer (the division "
-             "axis's definedness premise could not be asked)");
+      Report(Loc, "undetermined: the kernel seam did not answer (the "
+                  "division axis's definedness premise could not be asked)");
       continue;
     }
 
@@ -255,8 +258,8 @@ void checkGuardedDivides(const clang::FunctionDecl *Function, KernelSeam *Seam,
     std::optional<std::string> Answer =
         Seam->Ask2("kernel_scalar_disjoint", NarrowedWire, ZeroSetWire);
     if (!Answer) {
-      Report("undetermined: the kernel seam did not answer (the "
-             "disjointness question returned nothing)");
+      Report(Loc, "undetermined: the kernel seam did not answer (the "
+                  "disjointness question returned nothing)");
       continue;
     }
     // A refusal (an {"error": ...} object) or a returned false both
@@ -265,8 +268,8 @@ void checkGuardedDivides(const clang::FunctionDecl *Function, KernelSeam *Seam,
     // from the walk's point of view the definedness premise is still
     // open either way.
     if (Answer->find(R"("disjoint":true)") == std::string::npos) {
-      Report("undetermined: division-by-a-window-admitting-zero (the "
-             "kernel did not confirm the guarded window excludes 0)");
+      Report(Loc, "undetermined: division-by-a-window-admitting-zero (the "
+                  "kernel did not confirm the guarded window excludes 0)");
     }
     // disjoint:true — the guard is confirmed to discharge the
     // division axis's definedness premise. Determined defined: stay

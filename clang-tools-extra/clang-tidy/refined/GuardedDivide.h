@@ -24,6 +24,7 @@
 #ifndef LLVM_CLANG_TOOLS_EXTRA_REFINED_GUARDEDDIVIDE_H
 #define LLVM_CLANG_TOOLS_EXTRA_REFINED_GUARDEDDIVIDE_H
 
+#include "clang/Basic/SourceLocation.h"
 #include "llvm/ADT/StringRef.h"
 #include <functional>
 
@@ -35,17 +36,22 @@ namespace clang::tidy::refined {
 
 class KernelSeam;
 
-/// Report(Message) is called once per integer division whose divisor
-/// resolves to a ParmVarDecl of a fixed-width signed integer type, but
-/// ONLY when the division is undetermined — a dominating `if (divisor
-/// == 0) { return ...; }` guard proven (via Seam) to exclude 0 from
-/// the divisor's window stays silent, mirroring RefinedCheck::
-/// checkBandPremises' silent-on-satisfied-premise shape. Message
-/// names the blocking construct: "division-by-a-window-admitting-zero"
-/// when no guard is found, or a kernel-seam failure reason when Seam
-/// is null/not live/does not answer.
-void checkGuardedDivides(const clang::FunctionDecl *Function, KernelSeam *Seam,
-                          const std::function<void(llvm::StringRef)> &Report);
+/// Report(Loc, Message) is called once per integer division whose
+/// divisor resolves to a ParmVarDecl of a fixed-width signed integer
+/// type, but ONLY when the division is undetermined — a dominating
+/// `if (divisor == 0) { return ...; }` guard proven (via Seam) to
+/// exclude 0 from the divisor's window stays silent, mirroring
+/// RefinedCheck::checkBandPremises' silent-on-satisfied-premise shape.
+/// Loc is the division expression's own getBeginLoc(), so the
+/// diagnostic attributes to the division site rather than printing
+/// bare. Message names the blocking construct:
+/// "division-by-a-window-admitting-zero" when no guard is found, or a
+/// kernel-seam failure reason when Seam is null/not live/does not
+/// answer.
+void checkGuardedDivides(
+    const clang::FunctionDecl *Function, KernelSeam *Seam,
+    const std::function<void(clang::SourceLocation, llvm::StringRef)>
+        &Report);
 
 } // namespace clang::tidy::refined
 

@@ -107,6 +107,11 @@ void RefinedCheck::checkBandPremises(const LangOptions &LangOpts) {
   const bool FiniteMathOnly =
       LangOpts.FastMath || (LangOpts.NoHonorInfs && LangOpts.NoHonorNaNs);
 
+  // These three diag() calls stay in the locationless
+  // diag(StringRef, Level) form deliberately: the fact is a per-TU
+  // compiler-flag premise (-ffast-math and relatives), not tied to any
+  // single expression or statement, so there is no SourceLocation that
+  // would be more correct than another.
   if (LangOpts.FastMath)
     diag("undetermined: -ffast-math refuses the IEEE-754 premise the "
          "kernel's binary64 theory requires");
@@ -134,6 +139,10 @@ void RefinedCheck::probeKernelSeam() {
   if (KernelPath.empty())
     return;
 
+  // Locationless diag() here too: this is a per-TU seam-liveness probe
+  // against a fixed wire literal, not a fact about any expression or
+  // statement in the translation unit, so there is no SourceLocation
+  // to attach.
   KernelSeam &Seam = seamForPath(KernelPath);
   if (!Seam.IsLive()) {
     diag("undetermined: the kernel seam did not answer (the library did "
@@ -157,7 +166,9 @@ void RefinedCheck::runGuardedDivideCheck(const FunctionDecl *Function) {
   // needs the seam to determine anything.
   KernelSeam *Seam = KernelPath.empty() ? nullptr : &seamForPath(KernelPath);
   checkGuardedDivides(Function, Seam,
-                       [this](StringRef Message) { diag(Message); });
+                       [this](SourceLocation Loc, StringRef Message) {
+                         diag(Loc, Message);
+                       });
 }
 
 void RefinedCheck::runUseAfterMoveCheck(const FunctionDecl *Function) {
@@ -168,14 +179,18 @@ void RefinedCheck::runUseAfterMoveCheck(const FunctionDecl *Function) {
   // undetermined until KernelPath is set.
   KernelSeam *Seam = KernelPath.empty() ? nullptr : &seamForPath(KernelPath);
   checkUseAfterMove(Function, Seam,
-                     [this](StringRef Message) { diag(Message); });
+                     [this](SourceLocation Loc, StringRef Message) {
+                       diag(Loc, Message);
+                     });
 }
 
 void RefinedCheck::runLockDisciplineCheck(const FunctionDecl *Function) {
   // No kernel seam is asked here at all: clang's own Thread Safety
   // Analysis fully determines every fact this unit relays, so this
   // runs identically whether or not KernelPath is set.
-  checkLockDiscipline(Function, [this](StringRef Message) { diag(Message); });
+  checkLockDiscipline(Function, [this](SourceLocation Loc, StringRef Message) {
+    diag(Loc, Message);
+  });
 }
 
 } // namespace clang::tidy::refined

@@ -27,34 +27,40 @@ namespace {
 /// domains.md §3) has already decided the fact.
 class RelayHandler : public threadSafety::ThreadSafetyHandler {
 public:
-  explicit RelayHandler(const std::function<void(llvm::StringRef)> &Report)
+  explicit RelayHandler(
+      const std::function<void(SourceLocation, llvm::StringRef)> &Report)
       : Report(Report) {}
 
-  void handleInvalidLockExp(SourceLocation) override {
-    Report("lock-discipline: a lock expression did not resolve to a "
-           "lockable object (clang's capability analysis could not "
-           "identify what the annotation names)");
+  void handleInvalidLockExp(SourceLocation Loc) override {
+    Report(Loc, "lock-discipline: a lock expression did not resolve to a "
+                "lockable object (clang's capability analysis could not "
+                "identify what the annotation names)");
   }
 
   void handleDoubleLock(StringRef Kind, Name LockName, SourceLocation,
-                        SourceLocation) override {
-    Report(("lock-discipline: '" + LockName + "' (" + Kind +
-            ") is acquired while already held (double lock)")
-               .str());
+                        SourceLocation LocDoubleLock) override {
+    // LocDoubleLock — the second (redundant) lock expression — is the
+    // violation site; LocLocked is the earlier, already-valid acquire.
+    Report(LocDoubleLock, ("lock-discipline: '" + LockName + "' (" + Kind +
+                           ") is acquired while already held (double lock)")
+                              .str());
   }
 
-  void handleUnmatchedUnlock(StringRef Kind, Name LockName, SourceLocation,
+  void handleUnmatchedUnlock(StringRef Kind, Name LockName, SourceLocation Loc,
                              SourceLocation) override {
-    Report(("lock-discipline: '" + LockName + "' (" + Kind +
-            ") is released with no prior matching acquire")
-               .str());
+    Report(Loc, ("lock-discipline: '" + LockName + "' (" + Kind +
+                 ") is released with no prior matching acquire")
+                    .str());
   }
 
   void handleIncorrectUnlockKind(StringRef Kind, Name LockName,
                                  threadSafety::LockKind,
                                  threadSafety::LockKind, SourceLocation,
-                                 SourceLocation) override {
-    Report(("lock-discipline: '" + LockName + "' (" + Kind +
+                                 SourceLocation LocUnlock) override {
+    // LocUnlock is the offending release; LocLocked is the earlier,
+    // correctly-kinded acquire.
+    Report(LocUnlock,
+           ("lock-discipline: '" + LockName + "' (" + Kind +
             ") is released with the wrong lock kind (shared/exclusive "
             "mismatch)")
                .str());
@@ -63,56 +69,62 @@ public:
   void handleMutexNotHeld(StringRef Kind, const NamedDecl *D,
                           threadSafety::ProtectedOperationKind POK,
                           Name LockName, threadSafety::LockKind,
-                          SourceLocation, Name *) override {
+                          SourceLocation Loc, Name *) override {
     std::string Target = D ? D->getNameAsString() : "<unknown>";
     std::string Operation =
         POK == threadSafety::POK_VarAccess
             ? "accessing"
             : POK == threadSafety::POK_VarDereference ? "dereferencing"
                                                         : "calling";
-    Report("lock-discipline: " + Operation + " '" + Target +
-           "' requires '" + LockName.str() + "' (" + Kind.str() +
-           ") which is not held here");
+    Report(Loc, "lock-discipline: " + Operation + " '" + Target +
+                "' requires '" + LockName.str() + "' (" + Kind.str() +
+                ") which is not held here");
   }
 
   void handleNoMutexHeld(const NamedDecl *D,
                          threadSafety::ProtectedOperationKind POK,
-                         threadSafety::AccessKind, SourceLocation) override {
+                         threadSafety::AccessKind, SourceLocation Loc) override {
     std::string Target = D ? D->getNameAsString() : "<unknown>";
     std::string Operation =
         POK == threadSafety::POK_VarAccess
             ? "accessing"
             : POK == threadSafety::POK_VarDereference ? "dereferencing"
                                                         : "calling";
-    Report("lock-discipline: " + Operation + " '" + Target +
-           "' requires a capability, and none is held at this program "
-           "point");
+    Report(Loc, "lock-discipline: " + Operation + " '" + Target +
+                "' requires a capability, and none is held at this program "
+                "point");
   }
 
-  void handleExclusiveAndShared(StringRef Kind, Name LockName, SourceLocation,
-                                SourceLocation) override {
-    Report(("lock-discipline: '" + LockName + "' (" + Kind +
-            ") is held exclusively on one control-flow arm and shared on "
-            "another")
-               .str());
+  void handleExclusiveAndShared(StringRef Kind, Name LockName,
+                                SourceLocation Loc, SourceLocation) override {
+    Report(Loc, ("lock-discipline: '" + LockName + "' (" + Kind +
+                 ") is held exclusively on one control-flow arm and shared "
+                 "on another")
+                    .str());
   }
 
-  void handleMutexHeldEndOfScope(StringRef Kind, Name LockName, SourceLocation,
-                                 SourceLocation, threadSafety::LockErrorKind,
+  void handleMutexHeldEndOfScope(StringRef Kind, Name LockName,
+                                 SourceLocation, SourceLocation LocEndOfScope,
+                                 threadSafety::LockErrorKind,
                                  bool) override {
-    Report(("lock-discipline: '" + LockName + "' (" + Kind +
-            ") is not consistently held/released across every control-flow "
-            "path")
+    // LocEndOfScope — where the mismatch is actually observed — is the
+    // violation site; LocLocked is the earlier acquire.
+    Report(LocEndOfScope,
+           ("lock-discipline: '" + LockName + "' (" + Kind +
+            ") is not consistently held/released across every "
+            "control-flow path")
                .str());
   }
 
-  const std::function<void(llvm::StringRef)> &Report;
+  const std::function<void(SourceLocation, llvm::StringRef)> &Report;
 };
 
 } // namespace
 
-void checkLockDiscipline(const clang::FunctionDecl *Function,
-                          const std::function<void(llvm::StringRef)> &Report) {
+void checkLockDiscipline(
+    const clang::FunctionDecl *Function,
+    const std::function<void(clang::SourceLocation, llvm::StringRef)>
+        &Report) {
   if (!Function->hasBody())
     return;
 

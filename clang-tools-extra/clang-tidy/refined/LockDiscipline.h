@@ -41,6 +41,7 @@
 #ifndef LLVM_CLANG_TOOLS_EXTRA_REFINED_LOCKDISCIPLINE_H
 #define LLVM_CLANG_TOOLS_EXTRA_REFINED_LOCKDISCIPLINE_H
 
+#include "clang/Basic/SourceLocation.h"
 #include "llvm/ADT/StringRef.h"
 #include <functional>
 
@@ -52,19 +53,24 @@ namespace clang::tidy::refined {
 
 /// Runs clang's own Thread Safety Analysis
 /// (threadSafety::runThreadSafetyAnalysis) over Function's CFG and
-/// relays every fact it reports through Report(Message) — no kernel
-/// seam is asked; the fact is fully determined by clang's own
-/// annotation-driven capability analysis. Silent when the function
-/// carries no capability annotations at all (the analysis has nothing
-/// to check, per the finding's own severity note) or when every
-/// annotated access is confirmed to hold its required capability.
-/// Message names the specific violation clang's handler reported
-/// (mutex not held, double lock, unmatched unlock, and the other
-/// ThreadSafetyHandler categories), never a generic "undetermined" —
-/// this fact is fully determined either way, not blocked on an
-/// unrecognized construct the way the kernel-seam units are.
-void checkLockDiscipline(const clang::FunctionDecl *Function,
-                          const std::function<void(llvm::StringRef)> &Report);
+/// relays every fact it reports through Report(Loc, Message) — no
+/// kernel seam is asked; the fact is fully determined by clang's own
+/// annotation-driven capability analysis. Loc is the SourceLocation
+/// clang's own ThreadSafetyHandler callback already receives for that
+/// fact (the access/acquire/release site), passed straight through.
+/// Silent when the function carries no capability annotations at all
+/// (the analysis has nothing to check, per the finding's own severity
+/// note) or when every annotated access is confirmed to hold its
+/// required capability. Message names the specific violation clang's
+/// handler reported (mutex not held, double lock, unmatched unlock,
+/// and the other ThreadSafetyHandler categories), never a generic
+/// "undetermined" — this fact is fully determined either way, not
+/// blocked on an unrecognized construct the way the kernel-seam units
+/// are.
+void checkLockDiscipline(
+    const clang::FunctionDecl *Function,
+    const std::function<void(clang::SourceLocation, llvm::StringRef)>
+        &Report);
 
 } // namespace clang::tidy::refined
 

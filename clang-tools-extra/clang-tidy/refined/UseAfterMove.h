@@ -30,6 +30,7 @@
 #ifndef LLVM_CLANG_TOOLS_EXTRA_REFINED_USEAFTERMOVE_H
 #define LLVM_CLANG_TOOLS_EXTRA_REFINED_USEAFTERMOVE_H
 
+#include "clang/Basic/SourceLocation.h"
 #include "llvm/ADT/StringRef.h"
 #include <functional>
 
@@ -41,19 +42,23 @@ namespace clang::tidy::refined {
 
 class KernelSeam;
 
-/// Report(Message) is called once per local variable this unit
+/// Report(Loc, Message) is called once per local variable this unit
 /// recognizes as moved-from (`T y = std::move(x);` or
 /// `y = std::move(x);`, `x` a local VarDecl with no pointer/reference
 /// type) and then read again before any statement re-seeds it — a
-/// deref, a member access, a copy, or a plain use of the name. Silent
+/// deref, a member access, a copy, or a plain use of the name. Loc is
+/// the moved-from re-read's own DeclRefExpr location, so the
+/// diagnostic attributes to the use site rather than the move. Silent
 /// when a recognized moved-from local is never read again, or when no
 /// move of a locally-recognized shape is found at all. Message names
 /// the blocking construct ("use-after-move") when the kernel confirms
 /// the moved-from tag is not disjoint from the live state, or a
 /// kernel-seam failure reason when Seam is null/not live/does not
 /// answer for a recognized move+use pair.
-void checkUseAfterMove(const clang::FunctionDecl *Function, KernelSeam *Seam,
-                        const std::function<void(llvm::StringRef)> &Report);
+void checkUseAfterMove(
+    const clang::FunctionDecl *Function, KernelSeam *Seam,
+    const std::function<void(clang::SourceLocation, llvm::StringRef)>
+        &Report);
 
 } // namespace clang::tidy::refined
 

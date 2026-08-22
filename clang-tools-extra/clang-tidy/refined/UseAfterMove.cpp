@@ -232,8 +232,10 @@ std::vector<MoveThenUse> findMoveThenUses(const clang::CompoundStmt *Body) {
 
 } // namespace
 
-void checkUseAfterMove(const clang::FunctionDecl *Function, KernelSeam *Seam,
-                        const std::function<void(llvm::StringRef)> &Report) {
+void checkUseAfterMove(
+    const clang::FunctionDecl *Function, KernelSeam *Seam,
+    const std::function<void(clang::SourceLocation, llvm::StringRef)>
+        &Report) {
   if (!Function->hasBody())
     return;
   const auto *Body = clang::dyn_cast<clang::CompoundStmt>(Function->getBody());
@@ -241,9 +243,10 @@ void checkUseAfterMove(const clang::FunctionDecl *Function, KernelSeam *Seam,
     return;
 
   for (const MoveThenUse &Pair : findMoveThenUses(Body)) {
+    clang::SourceLocation Loc = Pair.Use->getLocation();
     if (!Seam || !Seam->IsLive()) {
-      Report("undetermined: the kernel seam did not answer (the "
-             "use-after-move premise could not be asked)");
+      Report(Loc, "undetermined: the kernel seam did not answer (the "
+                  "use-after-move premise could not be asked)");
       continue;
     }
 
@@ -262,8 +265,8 @@ void checkUseAfterMove(const clang::FunctionDecl *Function, KernelSeam *Seam,
     std::optional<std::string> Answer =
         Seam->Ask2("kernel_scalar_disjoint", MovedWire, MovedOrFreedSetWire);
     if (!Answer) {
-      Report("undetermined: the kernel seam did not answer (the "
-             "disjointness question returned nothing)");
+      Report(Loc, "undetermined: the kernel seam did not answer (the "
+                  "disjointness question returned nothing)");
       continue;
     }
     // disjoint:false confirms the moved tag sits inside the forbidden
@@ -273,12 +276,13 @@ void checkUseAfterMove(const clang::FunctionDecl *Function, KernelSeam *Seam,
     // both mean the walk does not report a violation from this ask
     // alone.
     if (Answer->find(R"("disjoint":false)") != std::string::npos) {
-      Report("undetermined: use-after-move (the kernel confirmed the "
-             "moved-from tag is not disjoint from the live/valid state)");
+      Report(Loc, "undetermined: use-after-move (the kernel confirmed the "
+                  "moved-from tag is not disjoint from the live/valid "
+                  "state)");
     } else {
-      Report("undetermined: the kernel did not confirm the moved-from "
-             "tag as forbidden (the disjointness ask did not return "
-             "disjoint:false)");
+      Report(Loc, "undetermined: the kernel did not confirm the "
+                  "moved-from tag as forbidden (the disjointness ask did "
+                  "not return disjoint:false)");
     }
   }
 }
