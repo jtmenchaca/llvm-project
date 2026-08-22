@@ -12,6 +12,7 @@
 #include "KernelSeam.h"
 #include "LockDiscipline.h"
 #include "SignedOverflow.h"
+#include "SwitchEnumWindow.h"
 #include "UseAfterMove.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
@@ -95,6 +96,7 @@ void RefinedCheck::check(const MatchFinder::MatchResult &Result) {
     runGuardedDivideCheck(Function);
     runSignedOverflowCheck(Function);
     runGuardedIndexCheck(Function);
+    runSwitchEnumWindowCheck(Function);
     runUseAfterMoveCheck(Function);
     runLockDisciplineCheck(Function);
   }
@@ -187,6 +189,19 @@ void RefinedCheck::runGuardedIndexCheck(const FunctionDecl *Function) {
                       [this](SourceLocation Loc, StringRef Message) {
                         diag(Loc, Message);
                       });
+}
+
+void RefinedCheck::runSwitchEnumWindowCheck(const FunctionDecl *Function) {
+  // Same no-seam-loaded posture as runGuardedDivideCheck: the switch
+  // recognition and the enum-underlying-window derivation both run
+  // without a seam configured, but confirming the case-label oneOf
+  // sits inside the derived window needs the seam, so every recognized
+  // switch reports undetermined until KernelPath is set.
+  KernelSeam *Seam = KernelPath.empty() ? nullptr : &seamForPath(KernelPath);
+  checkSwitchEnumWindows(Function, Seam,
+                        [this](SourceLocation Loc, StringRef Message) {
+                          diag(Loc, Message);
+                        });
 }
 
 void RefinedCheck::runUseAfterMoveCheck(const FunctionDecl *Function) {

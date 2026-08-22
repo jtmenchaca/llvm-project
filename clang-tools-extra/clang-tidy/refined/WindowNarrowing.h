@@ -6,14 +6,18 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// The shared window-narrowing helpers GuardedDivide.cpp, SignedOverflow.cpp,
-// and GuardedIndex.cpp all need: reading a fixed-width signed integer
+// The shared window-narrowing helpers GuardedDivide.cpp,
+// SignedOverflow.cpp, GuardedIndex.cpp, EnumWindow.cpp, and
+// SwitchEnumWindow.cpp all need: reading a fixed-width signed integer
 // type's exact representable window, peeling an expression down to a
-// ParmVarDecl of such a type, and narrowing a window by the comparisons
-// an enclosing `if` condition proves true. These lived in
-// GuardedDivide.cpp's anonymous namespace as the guarded-divide unit's
-// own machinery; moved here verbatim (names and doc comments unchanged)
-// once a second and third unit needed the same window arithmetic.
+// ParmVarDecl of such a type, narrowing a window by the comparisons an
+// enclosing `if` condition proves true, and the wire builders that
+// spell a window (or a window minus a value list) as a kernel-askable
+// set literal. The window-reading helpers lived in GuardedDivide.cpp's
+// anonymous namespace as the guarded-divide unit's own machinery, and
+// the wire builders as GuardedDivide.cpp's own file-local functions;
+// both moved here verbatim (names and doc comments unchanged) once
+// later units needed the same window arithmetic and wire shapes.
 //
 //===----------------------------------------------------------------------===//
 
@@ -23,6 +27,8 @@
 #include "clang/Basic/LLVM.h"
 #include <cstdint>
 #include <optional>
+#include <string>
+#include <vector>
 
 namespace clang {
 class ASTContext;
@@ -88,6 +94,36 @@ bool applyComparisonBound(const clang::Expr *Cond,
 bool narrowWindowByCondition(const clang::Expr *Cond,
                              const clang::ParmVarDecl *Param,
                              SignedWindow &Window);
+
+/// The wire literal for the window Lo..Hi, integer, as an
+/// atLeast/atMost/integer conjunction — encodeEnclosure's own shape
+/// in boundary/encode_sets.lean, spelled directly since this check
+/// module has no Lean-side encoder to call into. Numbers wire as
+/// {"num": N, "exp": 0} — an exact integer at exponent 0, the same
+/// {num,exp} pair encodeNumber's .fin case writes. Moved here
+/// (verbatim) from GuardedDivide.cpp's own anonymous namespace once
+/// EnumWindow.cpp needed the same wire shape.
+std::string windowWire(int64_t Lo, int64_t Hi);
+
+/// The wire literal for the single-element set {Value} — a `oneOf`
+/// singleton (encodeForm's `.OneOf w` ⇒ `{"form":"oneOf","w":[...]}`
+/// spelling, boundary/encode_sets.lean).
+std::string oneOfWire(int64_t Value);
+
+/// The wire literal for the set {Values[0], Values[1], ...} — a
+/// `oneOf` over every value in Values, generalizing the single-value
+/// oneOfWire to an arbitrary list (the enumerator set a switch's case
+/// labels name, e.g.).
+std::string oneOfWire(const std::vector<int64_t> &Values);
+
+/// The wire literal for Lo..Hi MINUS the oneOf over Values — the
+/// `difference` form wrapping the plain window and a oneOf over
+/// Values (encodeForm's `.Difference A B` ⇒
+/// `{"form":"difference","A":...,"B":...}` spelling,
+/// boundary/encode_sets.lean). GuardedDivide.cpp's windowMinusZeroWire
+/// is this generalized to the single-value case ({0}).
+std::string windowMinusOneOfWire(int64_t Lo, int64_t Hi,
+                                  const std::vector<int64_t> &Values);
 
 } // namespace clang::tidy::refined
 

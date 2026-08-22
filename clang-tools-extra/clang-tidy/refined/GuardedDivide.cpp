@@ -104,25 +104,15 @@ bool hasDominatingZeroGuard(const clang::CompoundStmt *Body,
   return false;
 }
 
-/// The wire literal for the window Lo..Hi, integer, as an
-/// atLeast/atMost/integer conjunction — encodeEnclosure's own shape
-/// in boundary/encode_sets.lean, spelled directly since this check
-/// module has no Lean-side encoder to call into. Numbers wire as
-/// {"num": N, "exp": 0} — an exact integer at exponent 0, the same
-/// {num,exp} pair encodeNumber's .fin case writes.
-std::string windowWire(int64_t Lo, int64_t Hi) {
-  std::string Wire;
-  Wire += R"({"forms":[)";
-  Wire += R"({"form":"atLeast","a":{"num":)" + std::to_string(Lo) + R"(,"exp":0}},)";
-  Wire += R"({"form":"atMost","a":{"num":)" + std::to_string(Hi) + R"(,"exp":0}},)";
-  Wire += R"({"form":"integer"}]})";
-  return Wire;
-}
+// windowWire moved to WindowNarrowing.h/.cpp (verbatim) once
+// EnumWindow.cpp needed the same wire shape.
 
 /// The wire literal for the single-element set {0} — the forbidden
 /// divisor value the division axis excludes, as a `oneOf` singleton
 /// (encodeForm's `.OneOf w` ⇒ `{"form":"oneOf","w":[...]}` spelling,
-/// boundary/encode_sets.lean).
+/// boundary/encode_sets.lean). WindowNarrowing.h's oneOfWire(0) states
+/// the same wire; this constant stays a plain string since GuardedDivide's
+/// forbidden value is always exactly {0}, never a caller-supplied list.
 const char *const ZeroSetWire = R"({"forms":[{"form":"oneOf","w":[{"num":0,"exp":0}]}]})";
 
 /// The wire literal for Lo..Hi MINUS {0} — the guard-narrowed divisor
@@ -130,15 +120,11 @@ const char *const ZeroSetWire = R"({"forms":[{"form":"oneOf","w":[{"num":0,"exp"
 /// carries, as a `difference` form wrapping the plain window and the
 /// same `oneOf` singleton at 0 (encodeForm's `.Difference A B` ⇒
 /// `{"form":"difference","A":...,"B":...}` spelling,
-/// boundary/encode_sets.lean).
+/// boundary/encode_sets.lean). WindowNarrowing.h's windowMinusOneOfWire
+/// generalizes this to an arbitrary value list; this wrapper pins that
+/// list to {0} for the division axis's own forbidden value.
 std::string windowMinusZeroWire(int64_t Lo, int64_t Hi) {
-  std::string Wire;
-  Wire += R"({"forms":[{"form":"difference","A":)";
-  Wire += windowWire(Lo, Hi);
-  Wire += R"(,"B":)";
-  Wire += ZeroSetWire;
-  Wire += "}]}";
-  return Wire;
+  return windowMinusOneOfWire(Lo, Hi, {0});
 }
 
 /// One RecursiveASTVisitor collecting every BinaryOperator(BO_Div)

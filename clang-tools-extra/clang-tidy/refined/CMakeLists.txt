@@ -13,6 +13,8 @@ add_clang_library(clangTidyRefinedModule STATIC
   GuardedDivide.cpp
   SignedOverflow.cpp
   GuardedIndex.cpp
+  EnumWindow.cpp
+  SwitchEnumWindow.cpp
   UseAfterMove.cpp
   LockDiscipline.cpp
 

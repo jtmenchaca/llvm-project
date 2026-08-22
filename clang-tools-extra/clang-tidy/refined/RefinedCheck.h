@@ -81,6 +81,20 @@ private:
   /// not; silent when it is.
   void runGuardedIndexCheck(const FunctionDecl *Function);
 
+  /// Calls into the switch-enum-window unit (SwitchEnumWindow.h::
+  /// checkSwitchEnumWindows): finds every `switch` over a fixed-width
+  /// signed-integer-underlying-type enum parameter with a `default`
+  /// arm, derives the enum's underlying-type window (EnumWindow.h::
+  /// enumUnderlyingWindow, cpp-pins.md enum.2), and asks the kernel
+  /// seam's `kernel_scalar_subset` whether the switch's own case-label
+  /// oneOf sits inside that derived window — the premise that licenses
+  /// stating the default arm's residual (the derived window minus the
+  /// case-label oneOf). Emits a diagnostic naming
+  /// enum-underlying-window-not-derived when the enum's underlying
+  /// type is not fixed or the kernel does not confirm the containment;
+  /// silent when it does.
+  void runSwitchEnumWindowCheck(const FunctionDecl *Function);
+
   /// Calls into the use-after-move unit (UseAfterMove.h::
   /// checkUseAfterMove): finds a single, no-aliasing local
   /// (value-typed, no pointers/fields) moved via `std::move` and then
