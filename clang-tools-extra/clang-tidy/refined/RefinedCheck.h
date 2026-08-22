@@ -62,6 +62,16 @@ private:
   /// to exclude 0.
   void runGuardedDivideCheck(const FunctionDecl *Function);
 
+  /// Calls into the use-after-move unit (UseAfterMove.h::
+  /// checkUseAfterMove): finds a single, no-aliasing local
+  /// (value-typed, no pointers/fields) moved via `std::move` and then
+  /// read again later in the same statement list, and asks the kernel
+  /// seam whether the moved-from tag is disjoint from the live state.
+  /// Emits a diagnostic naming use-after-move when confirmed, or a
+  /// kernel-seam failure reason when Seam is null/not live/does not
+  /// answer for a recognized move+use pair.
+  void runUseAfterMoveCheck(const FunctionDecl *Function);
+
   /// Loads the seam at KernelPath (lazily, once per process per
   /// distinct path, guarded by a mutex in RefinedCheck.cpp) and asks
   /// kernel_scalar_empty over a fixed wire literal. Emits one

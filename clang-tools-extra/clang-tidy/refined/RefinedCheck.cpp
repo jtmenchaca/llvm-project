@@ -9,6 +9,7 @@
 #include "RefinedCheck.h"
 #include "GuardedDivide.h"
 #include "KernelSeam.h"
+#include "UseAfterMove.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/RecursiveASTVisitor.h"
@@ -89,6 +90,7 @@ void RefinedCheck::check(const MatchFinder::MatchResult &Result) {
           Result.Nodes.getNodeAs<FunctionDecl>("refined-function")) {
     countFunctionBody(Function);
     runGuardedDivideCheck(Function);
+    runUseAfterMoveCheck(Function);
   }
 }
 
@@ -154,6 +156,17 @@ void RefinedCheck::runGuardedDivideCheck(const FunctionDecl *Function) {
   KernelSeam *Seam = KernelPath.empty() ? nullptr : &seamForPath(KernelPath);
   checkGuardedDivides(Function, Seam,
                        [this](StringRef Message) { diag(Message); });
+}
+
+void RefinedCheck::runUseAfterMoveCheck(const FunctionDecl *Function) {
+  // Same no-seam-loaded posture as runGuardedDivideCheck: the move+use
+  // recognition below still runs without a seam configured, but no row
+  // can be determined either way without asking the kernel whether the
+  // moved-from tag is forbidden, so every recognized pair reports
+  // undetermined until KernelPath is set.
+  KernelSeam *Seam = KernelPath.empty() ? nullptr : &seamForPath(KernelPath);
+  checkUseAfterMove(Function, Seam,
+                     [this](StringRef Message) { diag(Message); });
 }
 
 } // namespace clang::tidy::refined

@@ -8,6 +8,7 @@ add_clang_library(clangTidyRefinedModule STATIC
   RefinedTidyModule.cpp
   KernelSeam.cpp
   GuardedDivide.cpp
+  UseAfterMove.cpp
 
   LINK_LIBS
   clangTidy
