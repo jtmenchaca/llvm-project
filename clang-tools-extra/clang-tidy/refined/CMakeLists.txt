@@ -7,6 +7,7 @@ add_clang_library(clangTidyRefinedModule STATIC
   RefinedCheck.cpp
   RefinedTidyModule.cpp
   KernelSeam.cpp
+  GuardedDivide.cpp
 
   LINK_LIBS
   clangTidy

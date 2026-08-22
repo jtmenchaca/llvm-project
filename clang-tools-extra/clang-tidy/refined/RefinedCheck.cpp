@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "RefinedCheck.h"
+#include "GuardedDivide.h"
 #include "KernelSeam.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
@@ -85,8 +86,10 @@ void RefinedCheck::check(const MatchFinder::MatchResult &Result) {
   }
 
   if (const auto *Function =
-          Result.Nodes.getNodeAs<FunctionDecl>("refined-function"))
+          Result.Nodes.getNodeAs<FunctionDecl>("refined-function")) {
     countFunctionBody(Function);
+    runGuardedDivideCheck(Function);
+  }
 }
 
 void RefinedCheck::storeOptions(ClangTidyOptions::OptionMap &Opts) {
@@ -140,6 +143,17 @@ void RefinedCheck::probeKernelSeam() {
   if (!Answer)
     diag("undetermined: the kernel seam did not answer (the question "
          "returned nothing)");
+}
+
+void RefinedCheck::runGuardedDivideCheck(const FunctionDecl *Function) {
+  // Empty/unset KernelPath: the same no-seam-loaded posture
+  // probeKernelSeam takes. The guard search below still runs
+  // (division rows with no guard at all are undetermined regardless
+  // of whether a seam is configured); only the guard-confirmed row
+  // needs the seam to determine anything.
+  KernelSeam *Seam = KernelPath.empty() ? nullptr : &seamForPath(KernelPath);
+  checkGuardedDivides(Function, Seam,
+                       [this](StringRef Message) { diag(Message); });
 }
 
 } // namespace clang::tidy::refined

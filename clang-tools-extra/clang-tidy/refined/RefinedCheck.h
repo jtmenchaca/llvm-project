@@ -52,6 +52,16 @@ private:
   /// what it visits. Determines nothing; the walk mounts here later.
   void countFunctionBody(const FunctionDecl *Function);
 
+  /// Calls into the guarded-divide unit (GuardedDivide.h::
+  /// checkGuardedDivides): finds every integer division whose divisor
+  /// is a fixed-width signed parameter and determines whether a
+  /// dominating `if (divisor == 0) { return ...; }` guard discharges
+  /// the division axis's definedness premise, asking the kernel seam
+  /// when KernelPath is set. Emits a diagnostic naming the blocking
+  /// construct when undetermined; silent when the guard is confirmed
+  /// to exclude 0.
+  void runGuardedDivideCheck(const FunctionDecl *Function);
+
   /// Loads the seam at KernelPath (lazily, once per process per
   /// distinct path, guarded by a mutex in RefinedCheck.cpp) and asks
   /// kernel_scalar_empty over a fixed wire literal. Emits one
