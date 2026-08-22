@@ -62,6 +62,25 @@ private:
   /// to exclude 0.
   void runGuardedDivideCheck(const FunctionDecl *Function);
 
+  /// Calls into the signed-overflow unit (SignedOverflow.h::
+  /// checkSignedOverflows): finds every addition of two fixed-width
+  /// signed integer parameters and determines whether the operands'
+  /// windows admit a sum outside the addition's own result type
+  /// window. Emits a diagnostic naming signed-overflow-on-addition when
+  /// the derived window does not fit; silent when it does. No kernel
+  /// seam is asked — the fits/doesn't-fit comparison is two int64
+  /// comparisons the walk reads locally today.
+  void runSignedOverflowCheck(const FunctionDecl *Function);
+
+  /// Calls into the guarded-index unit (GuardedIndex.h::
+  /// checkGuardedIndices): finds every subscript of a local fixed-size
+  /// array by a fixed-width signed integer parameter and determines
+  /// whether the index's window (narrowed by any enclosing if-guard
+  /// comparisons) is a subset of the array's valid [0, size-1] window.
+  /// Emits a diagnostic naming out-of-bounds-array-index when it is
+  /// not; silent when it is.
+  void runGuardedIndexCheck(const FunctionDecl *Function);
+
   /// Calls into the use-after-move unit (UseAfterMove.h::
   /// checkUseAfterMove): finds a single, no-aliasing local
   /// (value-typed, no pointers/fields) moved via `std::move` and then

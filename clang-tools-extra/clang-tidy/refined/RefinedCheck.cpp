@@ -8,8 +8,10 @@
 
 #include "RefinedCheck.h"
 #include "GuardedDivide.h"
+#include "GuardedIndex.h"
 #include "KernelSeam.h"
 #include "LockDiscipline.h"
+#include "SignedOverflow.h"
 #include "UseAfterMove.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
@@ -91,6 +93,8 @@ void RefinedCheck::check(const MatchFinder::MatchResult &Result) {
           Result.Nodes.getNodeAs<FunctionDecl>("refined-function")) {
     countFunctionBody(Function);
     runGuardedDivideCheck(Function);
+    runSignedOverflowCheck(Function);
+    runGuardedIndexCheck(Function);
     runUseAfterMoveCheck(Function);
     runLockDisciplineCheck(Function);
   }
@@ -169,6 +173,20 @@ void RefinedCheck::runGuardedDivideCheck(const FunctionDecl *Function) {
                        [this](SourceLocation Loc, StringRef Message) {
                          diag(Loc, Message);
                        });
+}
+
+void RefinedCheck::runSignedOverflowCheck(const FunctionDecl *Function) {
+  checkSignedOverflows(Function,
+                       [this](SourceLocation Loc, StringRef Message) {
+                         diag(Loc, Message);
+                       });
+}
+
+void RefinedCheck::runGuardedIndexCheck(const FunctionDecl *Function) {
+  checkGuardedIndices(Function,
+                      [this](SourceLocation Loc, StringRef Message) {
+                        diag(Loc, Message);
+                      });
 }
 
 void RefinedCheck::runUseAfterMoveCheck(const FunctionDecl *Function) {

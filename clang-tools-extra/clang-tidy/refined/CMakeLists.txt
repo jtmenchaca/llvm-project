@@ -9,7 +9,10 @@ add_clang_library(clangTidyRefinedModule STATIC
   RefinedCheck.cpp
   RefinedTidyModule.cpp
   KernelSeam.cpp
+  WindowNarrowing.cpp
   GuardedDivide.cpp
+  SignedOverflow.cpp
+  GuardedIndex.cpp
   UseAfterMove.cpp
   LockDiscipline.cpp
 

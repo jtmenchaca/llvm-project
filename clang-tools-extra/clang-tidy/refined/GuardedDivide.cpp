@@ -8,6 +8,7 @@
 
 #include "GuardedDivide.h"
 #include "KernelSeam.h"
+#include "WindowNarrowing.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/Expr.h"
@@ -15,7 +16,6 @@
 #include "clang/AST/Stmt.h"
 #include "clang/AST/Type.h"
 #include "llvm/Support/Casting.h"
-#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -25,50 +25,13 @@ namespace clang::tidy::refined {
 
 namespace {
 
-/// A fixed-width signed integer window, [-2^(Width-1), 2^(Width-1)-1],
-/// as PLAN.md's "plain types seed" section states for every
-/// fixed-width integer type: "int32_t seeds the 32-bit signed
-/// window." Width comes from ASTContext::getIntWidth, not a hardcoded
-/// 32 — the same shape serves int16_t divisors alongside int32_t,
-/// bounded to widths an int64_t can hold exactly (up to 64 bits) so
-/// the boundary values need no arbitrary-precision string building.
-struct SignedWindow {
-  int64_t Lo;
-  int64_t Hi;
-};
-
-/// Recognizes T as a fixed-width SIGNED integer type and returns its
-/// exact representable window. Declines (returns std::nullopt) for
-/// unsigned types, bool, non-integer types, and any width an int64_t
-/// cannot represent exactly (128-bit extensions) — this unit's first
-/// determination is scoped to the signed-divisor shape the fixture
-/// states (int32_t), the same narrowing PLAN.md's own "no invention"
-/// discipline asks for.
-std::optional<SignedWindow> signedIntegerWindow(clang::ASTContext &Context,
-                                                 clang::QualType T) {
-  T = T.getCanonicalType();
-  if (!T->isIntegerType() || T->isBooleanType() || !T->isSignedIntegerType())
-    return std::nullopt;
-
-  unsigned Width = Context.getIntWidth(T);
-  if (Width == 0 || Width > 64)
-    return std::nullopt;
-
-  int64_t Hi = Width == 64 ? INT64_MAX : (int64_t(1) << (Width - 1)) - 1;
-  int64_t Lo = Width == 64 ? INT64_MIN : -(int64_t(1) << (Width - 1));
-  return SignedWindow{Lo, Hi};
-}
-
 /// Peels casts/parens down to a DeclRefExpr naming a ParmVarDecl, or
-/// nullptr — the same "read the parameter a set rides on" shape
-/// PLAN.md's no-notation path assumes (a plain type IS the seed, no
-/// notation needed), restricted here to the divisor position.
+/// nullptr — signedParam (WindowNarrowing.h) restricted here to the
+/// divisor position, the same "read the parameter a set rides on"
+/// shape PLAN.md's no-notation path assumes (a plain type IS the
+/// seed, no notation needed).
 const clang::ParmVarDecl *divisorParam(const clang::Expr *E) {
-  E = E->IgnoreParenImpCasts();
-  const auto *Ref = clang::dyn_cast<clang::DeclRefExpr>(E);
-  if (!Ref)
-    return nullptr;
-  return clang::dyn_cast<clang::ParmVarDecl>(Ref->getDecl());
+  return signedParam(E);
 }
 
 /// True when Cond is `divisor == 0` or `0 == divisor` — the guard
@@ -95,86 +58,10 @@ bool isEqualsZeroGuard(const clang::Expr *Cond, const clang::ParmVarDecl *Diviso
   return false;
 }
 
-/// The integer literal an expression names, or nothing.
-std::optional<int64_t> integerLiteralValue(const clang::Expr *E) {
-  const auto *IL = clang::dyn_cast<clang::IntegerLiteral>(E->IgnoreParenImpCasts());
-  if (!IL)
-    return std::nullopt;
-  return IL->getValue().getSExtValue();
-}
-
-/// One comparison of the divisor against an integer literal, read as
-/// the bound it puts on the divisor's window when the comparison is
-/// TRUE. `divisor >= 1` lifts the low bound to 1, `divisor <= 100`
-/// drops the high bound to 100, and the mirrored spellings (`1 <=
-/// divisor`) say the same thing with the sides swapped. Returns false
-/// when the comparison is not one this reads, leaving Window untouched.
-bool applyComparisonBound(const clang::Expr *Cond,
-                          const clang::ParmVarDecl *Divisor,
-                          SignedWindow &Window) {
-  const auto *Bin = clang::dyn_cast<clang::BinaryOperator>(Cond->IgnoreParenImpCasts());
-  if (!Bin)
-    return false;
-
-  clang::BinaryOperatorKind Op = Bin->getOpcode();
-  const clang::Expr *LHS = Bin->getLHS();
-  const clang::Expr *RHS = Bin->getRHS();
-
-  // Normalize to `divisor <op> literal` — the mirrored spelling states
-  // the same bound with the comparison reversed.
-  std::optional<int64_t> Bound;
-  if (divisorParam(LHS) == Divisor) {
-    Bound = integerLiteralValue(RHS);
-  } else if (divisorParam(RHS) == Divisor) {
-    Bound = integerLiteralValue(LHS);
-    switch (Op) {
-    case clang::BO_LT: Op = clang::BO_GT; break;
-    case clang::BO_LE: Op = clang::BO_GE; break;
-    case clang::BO_GT: Op = clang::BO_LT; break;
-    case clang::BO_GE: Op = clang::BO_LE; break;
-    default: break;
-    }
-  }
-  if (!Bound)
-    return false;
-
-  switch (Op) {
-  case clang::BO_GT:
-    Window.Lo = std::max(Window.Lo, *Bound + 1);
-    return true;
-  case clang::BO_GE:
-    Window.Lo = std::max(Window.Lo, *Bound);
-    return true;
-  case clang::BO_LT:
-    Window.Hi = std::min(Window.Hi, *Bound - 1);
-    return true;
-  case clang::BO_LE:
-    Window.Hi = std::min(Window.Hi, *Bound);
-    return true;
-  default:
-    return false;
-  }
-}
-
-/// The divisor window a THEN-branch condition proves, when every leaf
-/// of that condition is a comparison against an integer literal joined
-/// by `&&`. `divisor >= 1 && divisor <= 100` narrows the plain type
-/// window to [1, 100], and a lone `divisor > 0` narrows it to [1, Hi] —
-/// both windows the plain `windowWire` spelling already states, so the
-/// same disjointness question the exact-equality guard asks is asked of
-/// them. An `||`, a comparison against a non-literal, or any other
-/// shape answers nothing rather than a partial narrowing.
-bool narrowWindowByCondition(const clang::Expr *Cond,
-                             const clang::ParmVarDecl *Divisor,
-                             SignedWindow &Window) {
-  const auto *Bin = clang::dyn_cast<clang::BinaryOperator>(Cond->IgnoreParenImpCasts());
-  if (Bin && Bin->getOpcode() == clang::BO_LAnd) {
-    bool Left = narrowWindowByCondition(Bin->getLHS(), Divisor, Window);
-    bool Right = narrowWindowByCondition(Bin->getRHS(), Divisor, Window);
-    return Left || Right;
-  }
-  return applyComparisonBound(Cond, Divisor, Window);
-}
+// integerLiteralValue, applyComparisonBound, and narrowWindowByCondition
+// moved to WindowNarrowing.h/.cpp (names and doc comments unchanged)
+// once SignedOverflow.cpp and GuardedIndex.cpp needed the same window
+// arithmetic this unit first built.
 
 /// True when Then unconditionally leaves the function — a `return`
 /// as the sole statement, or the sole statement of a compound `{
