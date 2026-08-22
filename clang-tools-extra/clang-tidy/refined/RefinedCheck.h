@@ -18,6 +18,7 @@
 #define LLVM_CLANG_TOOLS_EXTRA_REFINED_REFINEDCHECK_H
 
 #include "../ClangTidyCheck.h"
+#include <string>
 
 namespace clang::tidy::refined {
 
@@ -26,13 +27,18 @@ namespace clang::tidy::refined {
 /// relies on is refused, names the flag responsible. Also walks every
 /// FunctionDecl body with a counting visitor — the mount point the
 /// walk itself grows into; nothing is determined from that walk yet.
+/// When the KernelPath option is set, also asks the kernel one real
+/// question (kernel_scalar_empty) to prove the seam loads, owns the
+/// dylib on its owner thread, and answers in-process.
 class RefinedCheck : public ClangTidyCheck {
 public:
   RefinedCheck(StringRef Name, ClangTidyContext *Context)
-      : ClangTidyCheck(Name, Context) {}
+      : ClangTidyCheck(Name, Context),
+        KernelPath(Options.get("KernelPath", "")) {}
 
   void registerMatchers(ast_matchers::MatchFinder *Finder) override;
   void check(const ast_matchers::MatchFinder::MatchResult &Result) override;
+  void storeOptions(ClangTidyOptions::OptionMap &Opts) override;
 
 private:
   /// Reads FastMath/UnsafeFPMath/NoHonorNaNs/NoHonorInfs off LangOpts
@@ -45,6 +51,15 @@ private:
   /// Traverses every FunctionDecl body with a stub visitor that counts
   /// what it visits. Determines nothing; the walk mounts here later.
   void countFunctionBody(const FunctionDecl *Function);
+
+  /// Loads the seam at KernelPath (lazily, once per process per
+  /// distinct path, guarded by a mutex in RefinedCheck.cpp) and asks
+  /// kernel_scalar_empty over a fixed wire literal. Emits one
+  /// diagnostic naming the failing stage if the load or the ask does
+  /// not answer; stays quiet otherwise.
+  void probeKernelSeam();
+
+  const std::string KernelPath;
 };
 
 } // namespace clang::tidy::refined
