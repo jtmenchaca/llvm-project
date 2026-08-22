@@ -15,6 +15,7 @@
 #include "clang/AST/Stmt.h"
 #include "clang/AST/Type.h"
 #include "llvm/Support/Casting.h"
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -72,11 +73,7 @@ const clang::ParmVarDecl *divisorParam(const clang::Expr *E) {
 
 /// True when Cond is `divisor == 0` or `0 == divisor` — the guard
 /// shape d-ub-axis.cpp's guarded_divide row states: "if (divisor ==
-/// 0) { return 0; }". Only the exact-zero equality guard is
-/// recognized; anything else (a range guard, an inequality) is a
-/// different construct this unit does not read, per PLAN.md's
-/// "mirror the nearest existing mounted pattern rather than inventing
-/// structure."
+/// 0) { return 0; }".
 bool isEqualsZeroGuard(const clang::Expr *Cond, const clang::ParmVarDecl *Divisor) {
   const auto *Bin = clang::dyn_cast<clang::BinaryOperator>(Cond->IgnoreParenImpCasts());
   if (!Bin || Bin->getOpcode() != clang::BO_EQ)
@@ -96,6 +93,87 @@ bool isEqualsZeroGuard(const clang::Expr *Cond, const clang::ParmVarDecl *Diviso
   if (divisorParam(RHS) == Divisor && isZeroLiteral(LHS))
     return true;
   return false;
+}
+
+/// The integer literal an expression names, or nothing.
+std::optional<int64_t> integerLiteralValue(const clang::Expr *E) {
+  const auto *IL = clang::dyn_cast<clang::IntegerLiteral>(E->IgnoreParenImpCasts());
+  if (!IL)
+    return std::nullopt;
+  return IL->getValue().getSExtValue();
+}
+
+/// One comparison of the divisor against an integer literal, read as
+/// the bound it puts on the divisor's window when the comparison is
+/// TRUE. `divisor >= 1` lifts the low bound to 1, `divisor <= 100`
+/// drops the high bound to 100, and the mirrored spellings (`1 <=
+/// divisor`) say the same thing with the sides swapped. Returns false
+/// when the comparison is not one this reads, leaving Window untouched.
+bool applyComparisonBound(const clang::Expr *Cond,
+                          const clang::ParmVarDecl *Divisor,
+                          SignedWindow &Window) {
+  const auto *Bin = clang::dyn_cast<clang::BinaryOperator>(Cond->IgnoreParenImpCasts());
+  if (!Bin)
+    return false;
+
+  clang::BinaryOperatorKind Op = Bin->getOpcode();
+  const clang::Expr *LHS = Bin->getLHS();
+  const clang::Expr *RHS = Bin->getRHS();
+
+  // Normalize to `divisor <op> literal` — the mirrored spelling states
+  // the same bound with the comparison reversed.
+  std::optional<int64_t> Bound;
+  if (divisorParam(LHS) == Divisor) {
+    Bound = integerLiteralValue(RHS);
+  } else if (divisorParam(RHS) == Divisor) {
+    Bound = integerLiteralValue(LHS);
+    switch (Op) {
+    case clang::BO_LT: Op = clang::BO_GT; break;
+    case clang::BO_LE: Op = clang::BO_GE; break;
+    case clang::BO_GT: Op = clang::BO_LT; break;
+    case clang::BO_GE: Op = clang::BO_LE; break;
+    default: break;
+    }
+  }
+  if (!Bound)
+    return false;
+
+  switch (Op) {
+  case clang::BO_GT:
+    Window.Lo = std::max(Window.Lo, *Bound + 1);
+    return true;
+  case clang::BO_GE:
+    Window.Lo = std::max(Window.Lo, *Bound);
+    return true;
+  case clang::BO_LT:
+    Window.Hi = std::min(Window.Hi, *Bound - 1);
+    return true;
+  case clang::BO_LE:
+    Window.Hi = std::min(Window.Hi, *Bound);
+    return true;
+  default:
+    return false;
+  }
+}
+
+/// The divisor window a THEN-branch condition proves, when every leaf
+/// of that condition is a comparison against an integer literal joined
+/// by `&&`. `divisor >= 1 && divisor <= 100` narrows the plain type
+/// window to [1, 100], and a lone `divisor > 0` narrows it to [1, Hi] —
+/// both windows the plain `windowWire` spelling already states, so the
+/// same disjointness question the exact-equality guard asks is asked of
+/// them. An `||`, a comparison against a non-literal, or any other
+/// shape answers nothing rather than a partial narrowing.
+bool narrowWindowByCondition(const clang::Expr *Cond,
+                             const clang::ParmVarDecl *Divisor,
+                             SignedWindow &Window) {
+  const auto *Bin = clang::dyn_cast<clang::BinaryOperator>(Cond->IgnoreParenImpCasts());
+  if (Bin && Bin->getOpcode() == clang::BO_LAnd) {
+    bool Left = narrowWindowByCondition(Bin->getLHS(), Divisor, Window);
+    bool Right = narrowWindowByCondition(Bin->getRHS(), Divisor, Window);
+    return Left || Right;
+  }
+  return applyComparisonBound(Cond, Divisor, Window);
 }
 
 /// True when Then unconditionally leaves the function — a `return`
@@ -186,9 +264,30 @@ public:
     const clang::BinaryOperator *Division;
     const clang::ParmVarDecl *Divisor;
     SignedWindow Window;
+    /// The conditions of every `if` whose THEN-branch encloses this
+    /// division — each one holds wherever the division runs, so each
+    /// may narrow the divisor's window.
+    std::vector<const clang::Expr *> EnclosingConditions;
   };
 
   explicit DivisionCollector(clang::ASTContext &Context) : Context(Context) {}
+
+  /// Tracks the then-branch conditions on the way down so a division
+  /// found below knows which guards hold where it runs. The else-branch
+  /// is walked without the condition: the condition is FALSE there, and
+  /// this reads only the true-side narrowing.
+  bool TraverseIfStmt(clang::IfStmt *If) {
+    if (If->getCond() && If->getThen()) {
+      ActiveConditions.push_back(If->getCond());
+      bool Continue = TraverseStmt(If->getThen());
+      ActiveConditions.pop_back();
+      if (!Continue)
+        return false;
+    }
+    if (If->getElse())
+      return TraverseStmt(If->getElse());
+    return true;
+  }
 
   bool VisitBinaryOperator(clang::BinaryOperator *BO) {
     if (BO->getOpcode() != clang::BO_Div)
@@ -200,7 +299,7 @@ public:
         signedIntegerWindow(Context, Divisor->getType());
     if (!Window)
       return true;
-    Divisions.push_back({BO, Divisor, *Window});
+    Divisions.push_back({BO, Divisor, *Window, ActiveConditions});
     return true;
   }
 
@@ -208,6 +307,7 @@ public:
 
 private:
   clang::ASTContext &Context;
+  std::vector<const clang::Expr *> ActiveConditions;
 };
 
 } // namespace
@@ -227,9 +327,21 @@ void checkGuardedDivides(
 
   for (const DivisionCollector::Found &Found : Collector.Divisions) {
     clang::SourceLocation Loc = Found.Division->getBeginLoc();
+    // A guard the division sits INSIDE narrows the divisor's window by
+    // its own comparisons — `if (divisor >= 1 && divisor <= 100)` puts
+    // the division on [1, 100]. That narrowed window is a plain window,
+    // asked of the kernel exactly as the difference-form window below
+    // is: the walk states the bounds the guard proves and lets the
+    // disjointness decider say whether 0 survives.
+    SignedWindow Narrowed = Found.Window;
+    bool NarrowedByEnclosure = false;
+    for (const clang::Expr *Cond : Found.EnclosingConditions) {
+      if (narrowWindowByCondition(Cond, Found.Divisor, Narrowed))
+        NarrowedByEnclosure = true;
+    }
     bool Guarded =
         hasDominatingZeroGuard(Body, Found.Division, Found.Divisor);
-    if (!Guarded) {
+    if (!Guarded && !NarrowedByEnclosure) {
       Report(Loc, "undetermined: division-by-a-window-admitting-zero (no "
                   "dominating guard excludes 0 from the divisor's window)");
       continue;
@@ -253,8 +365,16 @@ void checkGuardedDivides(
     // discharges the premise by construction; the kernel's own
     // disjointness decider is asked to confirm it, so a refusal or an
     // unanswered seam still surfaces as undetermined.
+    // An enclosing comparison guard states plain bounds, so its window
+    // wires as the plain window. An early-return equality guard removes
+    // one value from the whole type window, which is the difference
+    // form. A body carrying both narrows by the bounds and then removes
+    // the tested value.
     std::string NarrowedWire =
-        windowMinusZeroWire(Found.Window.Lo, Found.Window.Hi);
+        NarrowedByEnclosure
+            ? (Guarded ? windowMinusZeroWire(Narrowed.Lo, Narrowed.Hi)
+                       : windowWire(Narrowed.Lo, Narrowed.Hi))
+            : windowMinusZeroWire(Found.Window.Lo, Found.Window.Hi);
     std::optional<std::string> Answer =
         Seam->Ask2("kernel_scalar_disjoint", NarrowedWire, ZeroSetWire);
     if (!Answer) {
