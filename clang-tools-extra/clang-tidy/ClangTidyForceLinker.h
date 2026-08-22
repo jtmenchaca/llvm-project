@@ -95,6 +95,11 @@ extern volatile int MiscModuleAnchorSource;
 [[maybe_unused]] static int MiscModuleAnchorDestination =
     MiscModuleAnchorSource;
 
+// This anchor is used to force the linker to link the RefinedModule.
+extern volatile int RefinedModuleAnchorSource;
+[[maybe_unused]] static int RefinedModuleAnchorDestination =
+    RefinedModuleAnchorSource;
+
 // This anchor is used to force the linker to link the ModernizeModule.
 extern volatile int ModernizeModuleAnchorSource;
 [[maybe_unused]] static int ModernizeModuleAnchorDestination =
