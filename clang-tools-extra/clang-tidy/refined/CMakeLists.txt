@@ -1,7 +1,9 @@
 # RefinedCpp's own module target, placed as a sibling of every other
 # check module (clang-tidy/misc, clang-tidy/bugprone, ...) and linked
 # the same way clang-tidy/misc/CMakeLists.txt links, plus libdl and
-# Threads for the KernelSeam's dlopen/dlsym/owner-thread calls.
+# Threads for the KernelSeam's dlopen/dlsym/owner-thread calls, and
+# clangAnalysis for LockDiscipline.cpp's direct call into clang's own
+# Thread Safety Analysis (AnalysisDeclContext, runThreadSafetyAnalysis).
 
 add_clang_library(clangTidyRefinedModule STATIC
   RefinedCheck.cpp
@@ -9,6 +11,7 @@ add_clang_library(clangTidyRefinedModule STATIC
   KernelSeam.cpp
   GuardedDivide.cpp
   UseAfterMove.cpp
+  LockDiscipline.cpp
 
   LINK_LIBS
   clangTidy
@@ -21,6 +24,7 @@ add_clang_library(clangTidyRefinedModule STATIC
 
 clang_target_link_libraries(clangTidyRefinedModule
   PRIVATE
+  clangAnalysis
   clangAST
   clangASTMatchers
   clangBasic

@@ -72,6 +72,16 @@ private:
   /// answer for a recognized move+use pair.
   void runUseAfterMoveCheck(const FunctionDecl *Function);
 
+  /// Calls into the lock-discipline unit (LockDiscipline.h::
+  /// checkLockDiscipline): runs clang's own Thread Safety Analysis over
+  /// the function's CFG and relays every fact it reports (mutex not
+  /// held, double lock, unmatched unlock, and the other
+  /// ThreadSafetyHandler categories) as a diagnostic. No kernel seam is
+  /// asked — the fact is fully determined by clang's own
+  /// annotation-driven capability analysis, per
+  /// findings/resource-and-layout-domains.md §5's ranking, unit 3.
+  void runLockDisciplineCheck(const FunctionDecl *Function);
+
   /// Loads the seam at KernelPath (lazily, once per process per
   /// distinct path, guarded by a mutex in RefinedCheck.cpp) and asks
   /// kernel_scalar_empty over a fixed wire literal. Emits one

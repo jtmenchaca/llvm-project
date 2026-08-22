@@ -9,6 +9,7 @@
 #include "RefinedCheck.h"
 #include "GuardedDivide.h"
 #include "KernelSeam.h"
+#include "LockDiscipline.h"
 #include "UseAfterMove.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
@@ -91,6 +92,7 @@ void RefinedCheck::check(const MatchFinder::MatchResult &Result) {
     countFunctionBody(Function);
     runGuardedDivideCheck(Function);
     runUseAfterMoveCheck(Function);
+    runLockDisciplineCheck(Function);
   }
 }
 
@@ -167,6 +169,13 @@ void RefinedCheck::runUseAfterMoveCheck(const FunctionDecl *Function) {
   KernelSeam *Seam = KernelPath.empty() ? nullptr : &seamForPath(KernelPath);
   checkUseAfterMove(Function, Seam,
                      [this](StringRef Message) { diag(Message); });
+}
+
+void RefinedCheck::runLockDisciplineCheck(const FunctionDecl *Function) {
+  // No kernel seam is asked here at all: clang's own Thread Safety
+  // Analysis fully determines every fact this unit relays, so this
+  // runs identically whether or not KernelPath is set.
+  checkLockDiscipline(Function, [this](StringRef Message) { diag(Message); });
 }
 
 } // namespace clang::tidy::refined
