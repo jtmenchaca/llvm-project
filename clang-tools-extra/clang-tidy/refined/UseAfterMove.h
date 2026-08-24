@@ -48,7 +48,7 @@ class KernelSeam;
 /// type) and then read again before any statement re-seeds it — a
 /// deref, a member access, a copy, or a plain use of the name. Loc is
 /// the moved-from re-read's own DeclRefExpr location, so the
-/// diagnostic attributes to the use site rather than the move. Silent
+/// diagnostic attributes to the use site rather than the move. Emits no diagnostic
 /// when a recognized moved-from local is never read again, or when no
 /// move of a locally-recognized shape is found at all. Message names
 /// the blocking construct ("use-after-move") when the kernel confirms

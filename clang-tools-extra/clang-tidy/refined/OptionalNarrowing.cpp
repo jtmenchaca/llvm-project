@@ -1,0 +1,430 @@
+//===----------------------------------------------------------------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+
+#include "OptionalNarrowing.h"
+#include "DeclNames.h"
+#include "clang/AST/ASTContext.h"
+#include "clang/AST/Decl.h"
+#include "clang/AST/DeclCXX.h"
+#include "clang/AST/Expr.h"
+#include "clang/AST/ExprCXX.h"
+#include "clang/AST/RecursiveASTVisitor.h"
+#include "clang/AST/Stmt.h"
+#include "clang/AST/Type.h"
+#include "clang/Basic/SourceManager.h"
+#include "llvm/ADT/StringRef.h"
+#include "llvm/Support/Casting.h"
+#include <string>
+#include <vector>
+
+namespace clang::tidy::refined {
+
+namespace {
+
+/// Mirrors NullDereference.cpp's NullState exactly, for std::optional's
+/// own has_value()/does-not gate instead of a pointer's null gate.
+enum class OptionalState { Empty, NonEmpty, Unknown };
+
+/// True for a class-typed local/parameter whose canonical record is
+/// std::optional<T> — read by qualified name, the same way
+/// NullDereference.cpp's isSmartPointerRecord reads the three
+/// std::*_ptr templates.
+bool isOptionalRecord(const clang::CXXRecordDecl *Record) {
+  if (!Record)
+    return false;
+  return Record->getQualifiedNameAsString() == "std::optional";
+}
+
+/// Peels E down through every wrapper node that carries no judgment of
+/// its own: parens, implicit casts (IgnoreParenImpCasts' own set),
+/// ExprWithCleanups (a full-expression's own destructor-cleanup
+/// wrapper — near-universal around a class-typed temporary/
+/// construction, per this unit's own corpus-measured fix: `std::
+/// optional<int32_t> opt;`'s implicit default-constructor call and
+/// `std::optional<int32_t> opt = std::nullopt;`'s converting-
+/// constructor call both surface wrapped in one), MaterializeTemporaryExpr
+/// (a prvalue materialized for reference binding), AND a
+/// CXXConstructExpr whose own constructor is a COPY or MOVE constructor
+/// with exactly one argument (a pure "materialize a copy" node —
+/// `packages/cpp/scripts/cpp-ast-dump.ts`'s own dump of
+/// empty_optional_value_call proved this exact shape: `std::optional<
+/// int32_t> opt = std::nullopt;`'s own initializer nests TWO
+/// CXXConstructExprs — optional's own `optional(nullopt_t)` constructor,
+/// whose single argument is ITSELF a `nullopt_t`'s own copy constructor
+/// call (`void (const nullopt_t&)`) wrapping the DeclRefExpr to the
+/// global `nullopt` — so a single peel of the outer CXXConstructExpr
+/// alone is not enough; this copy-constructor peel is what reaches the
+/// DeclRefExpr underneath). Loops rather than a single pass, since these
+/// wrappers can nest arbitrarily deep.
+const clang::Expr *fullyPeeled(const clang::Expr *E) {
+  for (;;) {
+    const clang::Expr *Start = E;
+    E = E->IgnoreParenImpCasts();
+    if (const auto *Cleanups = clang::dyn_cast<clang::ExprWithCleanups>(E)) {
+      E = Cleanups->getSubExpr();
+    } else if (const auto *Materialize =
+                   clang::dyn_cast<clang::MaterializeTemporaryExpr>(E)) {
+      E = Materialize->getSubExpr();
+    } else if (const auto *Construct =
+                   clang::dyn_cast<clang::CXXConstructExpr>(E)) {
+      // A single-argument CXXConstructExpr that MATERIALIZES A COPY —
+      // read two ways, since isCopyOrMoveConstructor()'s own
+      // [class.copy]-shaped check (first parameter a reference to the
+      // constructor's OWN class) is the general rule, but this unit
+      // reads it defensively rather than trusting that path alone: (a)
+      // the general rule (Ctor->isCopyOrMoveConstructor()), or (b) the
+      // constructed TYPE's own canonical record matches the single
+      // argument's own canonical record type exactly (a copy/move/
+      // converting-from-same-type construction has no independent
+      // judgment of its own regardless of which constructor overload
+      // Sema picked) — `nullopt_t`'s own `void (const nullopt_t&)`
+      // constructor (proved via `pnpm cpp:ast:dump` on
+      // empty_optional_value_call, nested inside optional(nullopt_t)'s
+      // own single argument) is exactly this shape either way.
+      const clang::CXXConstructorDecl *Ctor = Construct->getConstructor();
+      bool IsCopyLike = false;
+      if (Construct->getNumArgs() == 1 && Ctor) {
+        if (Ctor->isCopyOrMoveConstructor()) {
+          IsCopyLike = true;
+        } else {
+          clang::QualType ConstructedType =
+              Construct->getType().getCanonicalType().getUnqualifiedType();
+          clang::QualType ArgType = Construct->getArg(0)
+                                         ->getType()
+                                         .getCanonicalType()
+                                         .getUnqualifiedType();
+          if (ConstructedType == ArgType)
+            IsCopyLike = true;
+        }
+      }
+      if (IsCopyLike)
+        E = Construct->getArg(0);
+    }
+    if (E == Start)
+      return E;
+  }
+}
+
+/// Peels casts/parens down to a DeclRefExpr naming a local/parameter
+/// ValueDecl of std::optional<T> type, or nullptr.
+const clang::ValueDecl *optionalVar(const clang::Expr *E) {
+  E = fullyPeeled(E);
+  const auto *Ref = clang::dyn_cast<clang::DeclRefExpr>(E);
+  if (!Ref)
+    return nullptr;
+  const auto *Var = clang::dyn_cast<clang::ValueDecl>(Ref->getDecl());
+  if (!Var || !isOptionalRecord(Var->getType()->getAsCXXRecordDecl()))
+    return nullptr;
+  return Var;
+}
+
+/// True when E is `std::nullopt` (a DeclRefExpr naming the
+/// std::nullopt_t constant) — the provably-empty initializer shape
+/// this unit reads beyond a bare default-constructed declaration
+/// ([optional.ctor]'s own `optional(nullopt_t) noexcept` \ensures
+/// clause, the same "*this does not contain a value" postcondition
+/// the default constructor carries).
+bool isNulloptExpr(const clang::Expr *E) {
+  E = fullyPeeled(E);
+  const auto *Ref = clang::dyn_cast<clang::DeclRefExpr>(E);
+  if (!Ref)
+    return false;
+  const auto *Var = clang::dyn_cast<clang::VarDecl>(Ref->getDecl());
+  // The one std::nullopt singleton, read by qualified name — the same
+  // by-name recognition NullDereference.cpp's isSmartPointerRecord
+  // takes for a record type, applied here to a variable rather than a
+  // class.
+  return Var && Var->getQualifiedNameAsString() == "std::nullopt";
+}
+
+/// The optional-state a declaration's own initializer contributes.
+/// Corpus-measured fix: a class-typed local ALWAYS carries a
+/// CXXConstructExpr as its own initializer (VarDecl::hasInit() is TRUE
+/// even for `std::optional<int32_t> opt;` — the implicit default-
+/// constructor call clang always synthesizes for default-
+/// initialization of a class type — so the "no initializer at all"
+/// case this function used to gate on never actually occurs for this
+/// unit's own recognized type), and that CXXConstructExpr (default OR
+/// explicit) is frequently wrapped in an ExprWithCleanups (this unit's
+/// own fullyPeeled strips it, see that function's own comment).
+///
+/// Three CXXConstructExpr shapes, read directly off the constructor's
+/// own ARGUMENT COUNT (which constructor overload was actually
+/// selected, not the source spelling):
+///   - ZERO arguments: optional()'s own default constructor —
+///     [optional.ctor] line 3706-3719, "*this does not contain a
+///     value" — Empty. This is `std::optional<int32_t> opt;`'s actual
+///     shape.
+///   - ONE argument that is itself std::nullopt (isNulloptExpr, peeled
+///     through the SAME fullyPeeled wrappers): optional(nullopt_t)'s
+///     own constructor — same clause, same postcondition — Empty. This
+///     is `std::optional<int32_t> opt = std::nullopt;`'s actual shape
+///     (the nullopt_t-taking constructor, NOT a bare DeclRefExpr
+///     initializer).
+///   - ONE argument that is an integer literal: the value-converting
+///     constructor ([optional.ctor] line 3837-3874, "*this contains a
+///     value") — NonEmpty, narrowed to a literal initializer per this
+///     file's own "read the value a set rides on" discipline.
+/// Every other shape (a different argument count, a non-literal
+/// non-nullopt single argument) is Unknown.
+OptionalState stateOfInitializer(const clang::VarDecl &Var) {
+  if (!Var.hasInit())
+    return OptionalState::Unknown; // No CXXConstructExpr at all is not
+                                    // a shape this unit's own recognized
+                                    // std::optional<T> local takes; left
+                                    // as the honest open state rather
+                                    // than assuming a meaning.
+  const clang::Expr *Init = fullyPeeled(Var.getInit());
+
+  const auto *Construct = clang::dyn_cast<clang::CXXConstructExpr>(Init);
+  if (!Construct) {
+    // A bare `std::optional<int32_t> opt = 40;` COULD in principle
+    // elide down to something other than a CXXConstructExpr on some
+    // AST shape this unit has not seen — read the same three cases
+    // directly off Init as a defensive fallback.
+    if (isNulloptExpr(Init))
+      return OptionalState::Empty;
+    if (clang::isa<clang::IntegerLiteral>(Init))
+      return OptionalState::NonEmpty;
+    return OptionalState::Unknown;
+  }
+
+  if (Construct->getNumArgs() == 0)
+    return OptionalState::Empty;
+  if (Construct->getNumArgs() != 1)
+    return OptionalState::Unknown;
+
+  const clang::Expr *Arg = fullyPeeled(Construct->getArg(0));
+  if (isNulloptExpr(Arg))
+    return OptionalState::Empty;
+  if (clang::isa<clang::IntegerLiteral>(Arg))
+    return OptionalState::NonEmpty;
+  return OptionalState::Unknown;
+}
+
+/// True when Cond is `opt` (a bare optional read — operator bool()'s
+/// own truthiness test, [optional.observe] line 4476-4489: "true if
+/// and only if *this contains a value") or `opt.has_value()` (the
+/// same gate spelled as a named call, line 4491-4504) — the two
+/// non-empty-excluding guard shapes this unit reads.
+bool isNonEmptyGuard(const clang::Expr *Cond, const clang::ValueDecl *Var) {
+  Cond = Cond->IgnoreParenImpCasts();
+  if (optionalVar(Cond) == Var)
+    return true;
+  if (const auto *Call = clang::dyn_cast<clang::CXXMemberCallExpr>(Cond)) {
+    const clang::CXXMethodDecl *Method = Call->getMethodDecl();
+    if (!Method)
+      return false;
+    // `if (opt)` is a user-defined conversion: the condition lowers to a
+    // CXXMemberCallExpr of std::optional's explicit operator bool
+    // ([optional.observe]), which IgnoreParenImpCasts does not pass —
+    // measured on p-surface-c.cpp's guarded_optional_param_bool. Read
+    // both spellings of the same gate: has_value() and operator bool().
+    const bool IsHasValue = simpleName(Method) == "has_value";
+    const bool IsOperatorBool =
+        clang::isa<clang::CXXConversionDecl>(Method) &&
+        Method->getReturnType()->isBooleanType();
+    if (!IsHasValue && !IsOperatorBool)
+      return false;
+    return optionalVar(Call->getImplicitObjectArgument()) == Var;
+  }
+  return false;
+}
+
+/// Derives Var's optional-state at UseLoc — declaration initializer
+/// only, no reassignment tracking (this unit's own first cut mirrors
+/// NullDereference.cpp's localVarNullStateAtUse's straight-line scope,
+/// narrowed further since no fixture row here reassigns an optional
+/// after its declaration).
+OptionalState localVarOptionalStateAtUse(const clang::VarDecl &Var) {
+  return stateOfInitializer(Var);
+}
+
+/// Mirrors NullDereference.cpp's hasDominatingNonNullGuard exactly,
+/// A deref sitting INSIDE a condition, guarded by the condition's own
+/// short-circuit: `opt.has_value() && <B using *opt>` evaluates B only
+/// under a held gate ([expr.log.and]), and `!opt.has_value() || <B>`
+/// only under the same gate ([expr.log.or]: the second operand is
+/// evaluated only if the first is false). Recurses into whichever side
+/// holds the use, so nested conjunctions inside the disjunct read too.
+bool shortCircuitNonEmptyGuarded(const clang::Expr *Cond,
+                                  const clang::Expr *Use,
+                                  const clang::ValueDecl *Var) {
+  Cond = Cond->IgnoreParenImpCasts();
+  const auto *Bin = clang::dyn_cast<clang::BinaryOperator>(Cond);
+  if (!Bin)
+    return false;
+  const clang::Expr *Lhs = Bin->getLHS();
+  const clang::Expr *Rhs = Bin->getRHS();
+  const bool UseInRhs =
+      Rhs->getSourceRange().fullyContains(Use->getSourceRange());
+  if (Bin->getOpcode() == clang::BO_LAnd && UseInRhs) {
+    if (isNonEmptyGuard(Lhs, Var))
+      return true;
+    return shortCircuitNonEmptyGuarded(Rhs, Use, Var);
+  }
+  if (Bin->getOpcode() == clang::BO_LOr && UseInRhs) {
+    const auto *Not =
+        clang::dyn_cast<clang::UnaryOperator>(Lhs->IgnoreParenImpCasts());
+    if (Not && Not->getOpcode() == clang::UO_LNot &&
+        isNonEmptyGuard(Not->getSubExpr(), Var))
+      return true;
+    return shortCircuitNonEmptyGuarded(Rhs, Use, Var);
+  }
+  if (Lhs->getSourceRange().fullyContains(Use->getSourceRange()))
+    return shortCircuitNonEmptyGuarded(Lhs, Use, Var);
+  if (UseInRhs)
+    return shortCircuitNonEmptyGuarded(Rhs, Use, Var);
+  return false;
+}
+
+/// substituting isNonEmptyGuard for isNonNullGuard.
+bool hasDominatingNonEmptyGuard(const clang::Stmt *Node, const clang::Expr *Use,
+                                 const clang::ValueDecl *Var) {
+  if (Node == Use)
+    return false;
+  if (const auto *If = clang::dyn_cast<clang::IfStmt>(Node)) {
+    if (If->getCond() &&
+        If->getCond()->getSourceRange().fullyContains(Use->getSourceRange()))
+      return shortCircuitNonEmptyGuarded(If->getCond(), Use, Var);
+    if (If->getThen() &&
+        If->getThen()->getSourceRange().fullyContains(Use->getSourceRange())) {
+      if (isNonEmptyGuard(If->getCond(), Var))
+        return true;
+      return hasDominatingNonEmptyGuard(If->getThen(), Use, Var);
+    }
+    if (If->getElse() &&
+        If->getElse()->getSourceRange().fullyContains(Use->getSourceRange()))
+      return hasDominatingNonEmptyGuard(If->getElse(), Use, Var);
+    return false;
+  }
+  if (const auto *Compound = clang::dyn_cast<clang::CompoundStmt>(Node)) {
+    for (const clang::Stmt *Child : Compound->body())
+      if (Child->getSourceRange().fullyContains(Use->getSourceRange()))
+        return hasDominatingNonEmptyGuard(Child, Use, Var);
+  }
+  return false;
+}
+
+/// True when E, peeled of casts/parens, is `this` itself or a
+/// MemberExpr/subscript chain rooted at it — mirrors
+/// NullDereference.cpp's isRootedAtThis exactly (the current object's
+/// own storage is not this unit's aliasing construct at all).
+bool isRootedAtThis(const clang::Expr *E) {
+  E = E->IgnoreParenImpCasts();
+  if (clang::isa<clang::CXXThisExpr>(E))
+    return true;
+  if (const auto *Member = clang::dyn_cast<clang::MemberExpr>(E))
+    return isRootedAtThis(Member->getBase());
+  return false;
+}
+
+/// Every operator*()/operator->() call on a recognized std::optional<T>
+/// receiver — a CXXOperatorCallExpr, the same overloaded-operator shape
+/// NullDereference.cpp's own DereferenceCollector reads for a smart
+/// pointer. has_value()/operator bool() calls are never collected here
+/// — they are read directly by isNonEmptyGuard as the GUARD shape, not
+/// a value-read site.
+class OptionalReadCollector
+    : public clang::RecursiveASTVisitor<OptionalReadCollector> {
+public:
+  bool VisitCXXOperatorCallExpr(clang::CXXOperatorCallExpr *Call) {
+    if (Call->getOperator() != clang::OO_Star &&
+        Call->getOperator() != clang::OO_Arrow)
+      return true;
+    if (Call->getNumArgs() != 1)
+      return true;
+    const clang::Expr *Receiver = Call->getArg(0);
+    if (!isOptionalRecord(
+            Receiver->IgnoreParenImpCasts()->getType()->getAsCXXRecordDecl()))
+      return true;
+    if (isRootedAtThis(Receiver))
+      return true;
+    Sites.push_back({Call, Receiver});
+    return true;
+  }
+
+  /// `opt.value()` — the named-call twin of operator*(), same
+  /// \hardexpects has_value() premise ([optional.observe] line
+  /// 4506-...).
+  bool VisitCXXMemberCallExpr(clang::CXXMemberCallExpr *Call) {
+    const clang::CXXMethodDecl *Method = Call->getMethodDecl();
+    if (!Method || Method->getNameAsString() != "value")
+      return true;
+    const clang::Expr *Receiver = Call->getImplicitObjectArgument();
+    if (!isOptionalRecord(
+            Receiver->IgnoreParenImpCasts()->getType()->getAsCXXRecordDecl()))
+      return true;
+    if (isRootedAtThis(Receiver))
+      return true;
+    Sites.push_back({Call, Receiver});
+    return true;
+  }
+
+  std::vector<std::pair<const clang::Expr *, const clang::Expr *>> Sites;
+};
+
+} // namespace
+
+void checkOptionalNarrowing(
+    const clang::FunctionDecl *Function,
+    const std::function<void(clang::SourceLocation, llvm::StringRef)>
+        &Report) {
+  if (!Function->hasBody())
+    return;
+  const auto *Body = clang::dyn_cast<clang::CompoundStmt>(Function->getBody());
+  if (!Body)
+    return;
+
+  OptionalReadCollector Collector;
+  Collector.TraverseStmt(Function->getBody());
+
+  for (const auto &[Read, Base] : Collector.Sites) {
+    const clang::ValueDecl *Var = optionalVar(Base);
+    if (!Var) {
+      // A field of the current object accessed through `this` is
+      // excluded at collection time (isRootedAtThis); any other shape
+      // reaching here (a data member accessed via another object, a
+      // function's optional-typed return read directly, a reference
+      // alias) is this unit's own aliasing decline.
+      Report(Read->getBeginLoc(),
+             "undetermined: optional-state-through-aliasing-not-derived");
+      continue;
+    }
+
+    clang::SourceLocation Loc = Read->getBeginLoc();
+    OptionalState State;
+    if (const auto *LocalVar = clang::dyn_cast<clang::VarDecl>(Var);
+        LocalVar && LocalVar->isLocalVarDecl()) {
+      State = localVarOptionalStateAtUse(*LocalVar);
+    } else {
+      // A ParmVarDecl has no declaration-site initializer this unit
+      // reads: it starts Unknown, mirroring NullDereference.cpp's own
+      // parameter posture.
+      State = OptionalState::Unknown;
+    }
+
+    if (State == OptionalState::NonEmpty)
+      continue; // determined defined: no diagnostic owed on this row.
+
+    if (State == OptionalState::Empty) {
+      Report(Loc, "optional-empty-dereference: " + Var->getNameAsString() +
+                      " is provably empty at this read");
+      continue;
+    }
+
+    if (hasDominatingNonEmptyGuard(Body, Read, Var))
+      continue; // determined defined: no diagnostic owed on this row.
+
+    Report(Loc, "undetermined: optional-state-not-derived (" +
+                    Var->getNameAsString() +
+                    " may be empty; no dominating guard excludes it)");
+  }
+}
+
+} // namespace clang::tidy::refined

@@ -260,7 +260,7 @@ void checkUseAfterMove(
     // of a divisor window. The walk does not assume the tag is
     // forbidden by construction; the kernel's own disjointness decider
     // confirms it, so a refusal or an unanswered seam still surfaces
-    // as undetermined rather than a silently assumed verdict.
+    // as undetermined rather than an assumed verdict without naming it.
     std::string MovedWire = lifetimeCodeWire(LifetimeCode::Moved);
     std::optional<std::string> Answer =
         Seam->Ask2("kernel_scalar_disjoint", MovedWire, MovedOrFreedSetWire);

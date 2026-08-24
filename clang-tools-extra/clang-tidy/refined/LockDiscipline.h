@@ -58,7 +58,7 @@ namespace clang::tidy::refined {
 /// annotation-driven capability analysis. Loc is the SourceLocation
 /// clang's own ThreadSafetyHandler callback already receives for that
 /// fact (the access/acquire/release site), passed straight through.
-/// Silent when the function carries no capability annotations at all
+/// Emits no diagnostic when the function carries no capability annotations at all
 /// (the analysis has nothing to check, per the finding's own severity
 /// note) or when every annotated access is confirmed to hold its
 /// required capability. Message names the specific violation clang's

@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "GuardedIndex.h"
+#include "RefinedWindows.h"
 #include "WindowNarrowing.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
@@ -135,8 +136,15 @@ void checkGuardedIndices(
     for (const clang::Expr *Cond : Found.EnclosingConditions)
       narrowWindowByCondition(Cond, Found.Index, Narrowed);
 
-    if (fitsInsideArrayWindow(Narrowed, Found.ArrayWindow))
+    if (fitsInsideArrayWindow(Narrowed, Found.ArrayWindow)) {
+      // The narrowed index window is the determined fact: the subscript
+      // is confirmed in-bounds, and Narrowed IS the index's own bounded
+      // range at this site — the same interval fitsInsideArrayWindow
+      // just confirmed sits inside [0, size-1].
+      recordRefinedWindow(Found.Index->getSourceRange(), Narrowed,
+                          Found.Index->getType().getAsString());
       continue;
+    }
 
     clang::SourceLocation Loc = Found.Subscript->getBeginLoc();
     Report(Loc,

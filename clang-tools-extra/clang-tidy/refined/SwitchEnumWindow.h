@@ -39,7 +39,7 @@ class KernelSeam;
 /// `default` arm, but ONLY when the default arm's own residual window
 /// (the enum's derived underlying-type window minus the oneOf over the
 /// switch's own case-label values) cannot be confirmed. Loc is the
-/// switch's own getBeginLoc(). Silent when the enum's underlying-type
+/// switch's own getBeginLoc(). Emits no diagnostic when the enum's underlying-type
 /// window derives (enumUnderlyingWindow) and the kernel seam confirms
 /// the case-label oneOf sits inside that window (kernel_scalar_subset)
 /// — the default arm's residual is then a stated, kernel-confirmed

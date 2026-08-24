@@ -1,0 +1,242 @@
+//===----------------------------------------------------------------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+
+#include "CompoundAssignmentWindow.h"
+#include "RefinedWindows.h"
+#include "WindowNarrowing.h"
+#include "clang/AST/ASTContext.h"
+#include "clang/AST/Decl.h"
+#include "clang/AST/Expr.h"
+#include "clang/AST/RecursiveASTVisitor.h"
+#include "clang/AST/Stmt.h"
+#include "clang/AST/Type.h"
+#include "llvm/Support/Casting.h"
+#include <cstdint>
+#include <optional>
+
+namespace clang::tidy::refined {
+
+namespace {
+
+/// The folded window one step of `Var op= Literal` admits, for the
+/// three opcodes this unit reads. `+=`/`-=` mirror
+/// SignedOverflow.cpp's derivedSumWindow (a single literal is a
+/// singleton window [Literal,Literal], so LoA+LoB/HiA+HiB collapses to
+/// Lo+Literal/Hi+Literal); `*=` needs the general four-corner interval
+/// product since a negative Literal or a Current window straddling
+/// zero can flip which corner is the new min/max.
+std::optional<SignedWindow> foldCompoundStep(clang::BinaryOperatorKind Opcode,
+                                              const SignedWindow &Current,
+                                              int64_t Literal) {
+  switch (Opcode) {
+  case clang::BO_AddAssign:
+    return SignedWindow{Current.Lo + Literal, Current.Hi + Literal};
+  case clang::BO_SubAssign:
+    return SignedWindow{Current.Lo - Literal, Current.Hi - Literal};
+  case clang::BO_MulAssign: {
+    int64_t Corners[4] = {Current.Lo * Literal, Current.Hi * Literal,
+                          Current.Lo * Literal, Current.Hi * Literal};
+    int64_t Lo = Corners[0], Hi = Corners[0];
+    for (int64_t Corner : Corners) {
+      Lo = std::min(Lo, Corner);
+      Hi = std::max(Hi, Corner);
+    }
+    return SignedWindow{Lo, Hi};
+  }
+  default:
+    return std::nullopt;
+  }
+}
+
+/// True when Derived fits entirely inside the local's own declared type
+/// window — the same fits/doesn't-fit shape SignedOverflow.cpp's
+/// fitsInsideResultWindow reads, renamed locally to avoid an
+/// unnecessary cross-TU symbol.
+bool fitsInsideDeclaredWindow(const SignedWindow &Derived,
+                              const SignedWindow &Declared) {
+  return Derived.Lo >= Declared.Lo && Derived.Hi <= Declared.Hi;
+}
+
+/// True when S (an if/loop body) contains a CompoundAssignOperator
+/// whose LHS names Var — used by both the loop branch (silent, no
+/// Report) and the if branch (named decline) below, so a stray
+/// if/loop over OTHER locals never stops this unit's own fold.
+bool mentionsCompoundAssignmentOn(const clang::VarDecl &Var,
+                                  const clang::Stmt *S) {
+  class NestedMutationFinder
+      : public clang::RecursiveASTVisitor<NestedMutationFinder> {
+  public:
+    explicit NestedMutationFinder(const clang::VarDecl &Var) : Var(Var) {}
+    bool VisitCompoundAssignOperator(clang::CompoundAssignOperator *CAO) {
+      const auto *Ref = clang::dyn_cast<clang::DeclRefExpr>(
+          CAO->getLHS()->IgnoreParenImpCasts());
+      if (Ref && Ref->getDecl() == &Var)
+        Found = true;
+      return true;
+    }
+    const clang::VarDecl &Var;
+    bool Found = false;
+  };
+  NestedMutationFinder Finder(Var);
+  Finder.TraverseStmt(const_cast<clang::Stmt *>(S));
+  return Finder.Found;
+}
+
+/// Walks Body's own top-level statement list for one local Var: reads
+/// its literal declaration initializer as the seed window, then folds
+/// each straight-line CompoundAssignOperator on Var in statement order.
+///
+/// A LOOP (for/while/do) containing a compound assignment on Var stops
+/// the fold SILENTLY — no Report call at all. An accumulation carried
+/// across loop iterations is LoopWalk's own construct, not this unit's:
+/// reporting compound-assignment-not-straight-line here put a decline
+/// on every accumulator `+=` inside every loop in the corpus
+/// (r-math-loops.cpp's own rows), naming a construct another unit
+/// already owns. This unit's own floor stays straight-line-only; a loop
+/// body is simply outside its collection scope, the same way
+/// NullDereference.h's own `this`-rooted carve-out is not collected as
+/// a site at all rather than named as a decline.
+///
+/// An IF containing a compound assignment on Var DOES stop the fold
+/// with a named decline (compound-assignment-not-straight-line) — an
+/// if-branch is not loop-carried accumulation, and no other unit in
+/// this fork owns "did this conditional branch's compound assignment
+/// run," so the construct genuinely has no other owner yet.
+///
+/// A DeclRefExpr read of Var found in a later straight-line statement
+/// (outside any nested compound-assignment expression) records the
+/// window accumulated up to that point.
+void walkCompoundAssignments(
+    clang::ASTContext &Context, const clang::VarDecl &Var,
+    const clang::CompoundStmt &Body, SignedWindow DeclaredWindow,
+    const std::function<void(clang::SourceLocation, llvm::StringRef)>
+        &Report) {
+  std::optional<int64_t> Seed =
+      integerLiteralValue(Var.getInit()->IgnoreParenImpCasts());
+  if (!Seed)
+    return;
+  SignedWindow Current{*Seed, *Seed};
+  bool SawAnyCompoundStep = false;
+
+  for (const clang::Stmt *S : Body.body()) {
+    if (const auto *CAO = clang::dyn_cast<clang::CompoundAssignOperator>(S)) {
+      const auto *Ref = clang::dyn_cast<clang::DeclRefExpr>(
+          CAO->getLHS()->IgnoreParenImpCasts());
+      if (!Ref || Ref->getDecl() != &Var)
+        continue;
+
+      SawAnyCompoundStep = true;
+      std::optional<int64_t> Literal =
+          integerLiteralValue(CAO->getRHS()->IgnoreParenImpCasts());
+      if (!Literal) {
+        Report(CAO->getBeginLoc(),
+               "undetermined: compound-assignment-operand-not-literal "
+               "(the right-hand side is not an integer literal)");
+        return;
+      }
+
+      std::optional<SignedWindow> Folded =
+          foldCompoundStep(CAO->getOpcode(), Current, *Literal);
+      if (!Folded)
+        continue; // not one of +=/-=/*= — not read by this unit
+
+      if (!fitsInsideDeclaredWindow(*Folded, DeclaredWindow)) {
+        Report(CAO->getBeginLoc(),
+               "undetermined: signed-overflow-on-compound-assignment (the "
+               "folded window does not fit inside the local's declared "
+               "type window)");
+        return;
+      }
+
+      Current = *Folded;
+      recordRefinedWindow(CAO->getSourceRange(), Current,
+                          Var.getType().getAsString());
+      continue;
+    }
+
+    // A loop (for/while/do) containing a compound assignment on Var
+    // stops the fold SILENTLY — LoopWalk's own construct, not a
+    // decline this unit names. See this function's own doc comment for
+    // why: an accumulator `+=` inside a loop is not this unit's
+    // straight-line shape at all, so no site is collected for it here,
+    // the same "not a construct this unit has a name for" carve-out
+    // NullDereference.h's own `this`-rooted dereferences take.
+    if (clang::isa<clang::ForStmt>(S) || clang::isa<clang::WhileStmt>(S) ||
+        clang::isa<clang::DoStmt>(S)) {
+      if (mentionsCompoundAssignmentOn(Var, S))
+        return; // silent: LoopWalk's own construct, no Report call
+      continue;
+    }
+
+    // An if-branch containing a compound assignment on Var DOES stop
+    // the fold with a named decline — no other unit owns "did this
+    // conditional branch's compound assignment run."
+    if (clang::isa<clang::IfStmt>(S)) {
+      if (mentionsCompoundAssignmentOn(Var, S)) {
+        Report(S->getBeginLoc(),
+               "undetermined: compound-assignment-not-straight-line (a "
+               "compound assignment on this local sits inside an if, "
+               "outside this unit's straight-line scope)");
+        return;
+      }
+      continue;
+    }
+  }
+  (void)SawAnyCompoundStep;
+}
+
+/// One RecursiveASTVisitor finding every local VarDecl of fixed-width
+/// signed integer type with an integer-literal declaration initializer
+/// — the seed shape walkCompoundAssignments needs.
+class CompoundAssignmentCollector
+    : public clang::RecursiveASTVisitor<CompoundAssignmentCollector> {
+public:
+  CompoundAssignmentCollector(
+      clang::ASTContext &Context, const clang::CompoundStmt &Body,
+      const std::function<void(clang::SourceLocation, llvm::StringRef)>
+          &Report)
+      : Context(Context), Body(Body), Report(Report) {}
+
+  bool VisitVarDecl(clang::VarDecl *Var) {
+    if (!Var->isLocalVarDecl() || !Var->hasInit())
+      return true;
+    std::optional<SignedWindow> DeclaredWindow =
+        signedIntegerWindow(Context, Var->getType());
+    if (!DeclaredWindow)
+      return true;
+    if (!integerLiteralValue(Var->getInit()->IgnoreParenImpCasts()))
+      return true;
+
+    walkCompoundAssignments(Context, *Var, Body, *DeclaredWindow, Report);
+    return true;
+  }
+
+private:
+  clang::ASTContext &Context;
+  const clang::CompoundStmt &Body;
+  const std::function<void(clang::SourceLocation, llvm::StringRef)> &Report;
+};
+
+} // namespace
+
+void checkCompoundAssignmentWindows(
+    const clang::FunctionDecl *Function,
+    const std::function<void(clang::SourceLocation, llvm::StringRef)>
+        &Report) {
+  if (!Function->hasBody())
+    return;
+  const auto *Body = clang::dyn_cast<clang::CompoundStmt>(Function->getBody());
+  if (!Body)
+    return;
+
+  CompoundAssignmentCollector Collector(Function->getASTContext(), *Body,
+                                        Report);
+  Collector.TraverseStmt(Function->getBody());
+}
+
+} // namespace clang::tidy::refined

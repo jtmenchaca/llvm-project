@@ -14,6 +14,7 @@
 #include "TestFS.h"
 #include "TestIndex.h"
 #include "TestTU.h"
+#include "TidyProvider.h"
 #include "index/MemIndex.h"
 #include "clang/AST/Attr.h"
 #include "clang/Format/Format.h"
@@ -1790,6 +1791,108 @@ TEST(Hover, OffsetOfBuiltin) {
   ASSERT_TRUE(H);
   EXPECT_EQ(H->Name, "expression");
   EXPECT_EQ(H->Kind, index::SymbolKind::Unknown);
+}
+
+// The C++ adapter's own hover splice: clang-tidy/refined/GuardedIndex.cpp
+// determines the guarded-index shape's narrowed window (mirroring
+// GuardedDivide's own guarded shape, but needing no KernelSeam, so this
+// test needs no dylib fixture) and records it via
+// clang-tidy/refined/RefinedWindows.h; ParsedAST::build() drains the
+// record into the AST refined-check runs inside of; Hover.cpp reads it
+// back at the index parameter's own declaration and splices it onto the
+// hovered type, in the format_for_hover.go glyph convention (<= as
+// U+2264, x as the mathematical italic U+1D465).
+TEST(Hover, RefinedWindowSplice) {
+  Annotations T(R"cpp(
+    int guarded_index(int ^index) {
+      int data[4] = {10, 20, 30, 40};
+      if (index >= 0 && index <= 3) {
+        return data[index];
+      }
+      return -1;
+    }
+  )cpp");
+  TestTU TU = TestTU::withCode(T.code());
+  TU.ClangTidyProvider = addTidyChecks("refined-check");
+  auto AST = TU.build();
+  auto H = getHover(AST, T.point(), format::getLLVMStyle(), nullptr);
+  ASSERT_TRUE(H);
+  ASSERT_TRUE(H->Type);
+  EXPECT_EQ(H->Type->Type, "int {0 ≤ \U0001D465 ≤ 3}");
+}
+
+// editor.3's own C++ reading of "the host checker disagrees": inside a
+// covered case arm of an enum-scrutinee switch, the scrutinee IS that
+// arm's own enumerator (clang-tidy/refined/EnumeratorSet.cpp's
+// CaseArmCollector records SignedWindow{value, value} at every
+// DeclRefExpr of the scrutinee inside the arm's own straight-line,
+// unconditionally-exiting body). Hover.cpp's spliceRefinedWindow reads a
+// singleton window on an ENUM-typed position back as the enumerator's
+// own NAME ("Level = High") -- the read clang's bare enum type alone
+// fails to give -- followed by a second line noting clang's own
+// declared type verbatim, the C++ reading of hover.go:92,98's own
+// host-disagreement note. clang's own declared-type line prints "enum
+// Level", not bare "Level": TypePrinter::printTagType prepends the tag
+// keyword whenever PrintingPolicy::SuppressTagKeyword is true and the
+// type is a canonical unqualified tag (clangd's own printType, Hover.cpp
+// ~183, does exactly this "for extra clarity" on the ASTContext's real
+// PrintingPolicy, where SuppressTagKeyword defaults to LangOptions
+// ::CPlusPlus) -- the note carries that same clang-printed string
+// verbatim, unlike the enumerator claim on the first line, which reads
+// EnumDecl::getNameAsString() directly rather than the tag-prefixed
+// QualType::getAsString() spelling RefinedWindow::Sort itself carries
+// (Sort's own spelling is used only as CaseArmCollector's/
+// EnumByPrintedTypeFinder's shared lookup key, never shown to the
+// reader).
+TEST(Hover, RefinedWindowEnumCaseArmSplice) {
+  Annotations T(R"cpp(
+    enum class Level { Low, Medium, High };
+    int describe(Level level) {
+      switch (level) {
+        case Level::Low:
+          return 0;
+        case Level::Medium:
+          return 1;
+        case Level::High:
+          return (int)^level;
+      }
+      return -1;
+    }
+  )cpp");
+  TestTU TU = TestTU::withCode(T.code());
+  TU.ClangTidyProvider = addTidyChecks("refined-check");
+  auto AST = TU.build();
+  auto H = getHover(AST, T.point(), format::getLLVMStyle(), nullptr);
+  ASSERT_TRUE(H);
+  ASSERT_TRUE(H->Type);
+  EXPECT_EQ(H->Type->Type,
+           "Level = High\n(Note: clang type is 'enum Level')");
+}
+
+// The negative case for the same rule: a plain-int singleton --
+// AggregateMemberShape.cpp's own brace-init member shape, the same
+// no-diagnostic-on-success recording SwitchEnumWindow's enum-scrutinee
+// row takes, but over a plain `int` field, Sort names no enum -- keeps
+// the ordinary single-line {value <= x <= value} splice. clang's own
+// `int` type states nothing past "some int", so there is no enumerator
+// name to read out of it, and no note is owed: the type already
+// describes what it can, same as every other plain-int RefinedWindow
+// this file already pins (RefinedWindowSplice above).
+TEST(Hover, RefinedWindowPlainIntSingletonNoEnumNote) {
+  Annotations T(R"cpp(
+    struct Point { int x; int y; };
+    void make() {
+      Point p{^5, 6};
+    }
+  )cpp");
+  TestTU TU = TestTU::withCode(T.code());
+  TU.ClangTidyProvider = addTidyChecks("refined-check");
+  auto AST = TU.build();
+  auto H = getHover(AST, T.point(), format::getLLVMStyle(), nullptr);
+  ASSERT_TRUE(H);
+  ASSERT_TRUE(H->Type);
+  EXPECT_EQ(H->Type->Type, "int {5 ≤ \U0001D465 ≤ 5}");
+  EXPECT_EQ(H->Type->Type.find("Note"), std::string::npos);
 }
 
 TEST(Hover, All) {

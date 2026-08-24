@@ -27,30 +27,33 @@ namespace {
 /// domains.md §3) has already decided the fact.
 class RelayHandler : public threadSafety::ThreadSafetyHandler {
 public:
-  explicit RelayHandler(
-      const std::function<void(SourceLocation, llvm::StringRef)> &Report)
-      : Report(Report) {}
+  RelayHandler(const std::function<void(SourceLocation, llvm::StringRef)> &Report,
+               SourceLocation FunctionLoc)
+      : Report(Report), FunctionLoc(FunctionLoc) {}
 
   void handleInvalidLockExp(SourceLocation Loc) override {
-    Report(Loc, "lock-discipline: a lock expression did not resolve to a "
-                "lockable object (clang's capability analysis could not "
-                "identify what the annotation names)");
+    Report(anchored(Loc),
+           "lock-discipline: a lock expression did not resolve to a "
+           "lockable object (clang's capability analysis could not "
+           "identify what the annotation names)");
   }
 
   void handleDoubleLock(StringRef Kind, Name LockName, SourceLocation,
                         SourceLocation LocDoubleLock) override {
     // LocDoubleLock — the second (redundant) lock expression — is the
     // violation site; LocLocked is the earlier, already-valid acquire.
-    Report(LocDoubleLock, ("lock-discipline: '" + LockName + "' (" + Kind +
-                           ") is acquired while already held (double lock)")
-                              .str());
+    Report(anchored(LocDoubleLock),
+           ("lock-discipline: '" + LockName + "' (" + Kind +
+            ") is acquired while already held (double lock)")
+               .str());
   }
 
   void handleUnmatchedUnlock(StringRef Kind, Name LockName, SourceLocation Loc,
                              SourceLocation) override {
-    Report(Loc, ("lock-discipline: '" + LockName + "' (" + Kind +
-                 ") is released with no prior matching acquire")
-                    .str());
+    Report(anchored(Loc),
+           ("lock-discipline: '" + LockName + "' (" + Kind +
+            ") is released with no prior matching acquire")
+               .str());
   }
 
   void handleIncorrectUnlockKind(StringRef Kind, Name LockName,
@@ -59,7 +62,7 @@ public:
                                  SourceLocation LocUnlock) override {
     // LocUnlock is the offending release; LocLocked is the earlier,
     // correctly-kinded acquire.
-    Report(LocUnlock,
+    Report(anchored(LocUnlock),
            ("lock-discipline: '" + LockName + "' (" + Kind +
             ") is released with the wrong lock kind (shared/exclusive "
             "mismatch)")
@@ -76,9 +79,9 @@ public:
             ? "accessing"
             : POK == threadSafety::POK_VarDereference ? "dereferencing"
                                                         : "calling";
-    Report(Loc, "lock-discipline: " + Operation + " '" + Target +
-                "' requires '" + LockName.str() + "' (" + Kind.str() +
-                ") which is not held here");
+    Report(anchored(Loc), "lock-discipline: " + Operation + " '" + Target +
+                          "' requires '" + LockName.str() + "' (" +
+                          Kind.str() + ") which is not held here");
   }
 
   void handleNoMutexHeld(const NamedDecl *D,
@@ -90,33 +93,47 @@ public:
             ? "accessing"
             : POK == threadSafety::POK_VarDereference ? "dereferencing"
                                                         : "calling";
-    Report(Loc, "lock-discipline: " + Operation + " '" + Target +
-                "' requires a capability, and none is held at this program "
-                "point");
+    Report(anchored(Loc), "lock-discipline: " + Operation + " '" + Target +
+                          "' requires a capability, and none is held at "
+                          "this program point");
   }
 
   void handleExclusiveAndShared(StringRef Kind, Name LockName,
                                 SourceLocation Loc, SourceLocation) override {
-    Report(Loc, ("lock-discipline: '" + LockName + "' (" + Kind +
-                 ") is held exclusively on one control-flow arm and shared "
-                 "on another")
-                    .str());
+    Report(anchored(Loc),
+           ("lock-discipline: '" + LockName + "' (" + Kind +
+            ") is held exclusively on one control-flow arm and shared "
+            "on another")
+               .str());
   }
 
   void handleMutexHeldEndOfScope(StringRef Kind, Name LockName,
-                                 SourceLocation, SourceLocation LocEndOfScope,
+                                 SourceLocation LocLocked,
+                                 SourceLocation LocEndOfScope,
                                  threadSafety::LockErrorKind,
                                  bool) override {
     // LocEndOfScope — where the mismatch is actually observed — is the
-    // violation site; LocLocked is the earlier acquire.
-    Report(LocEndOfScope,
+    // violation site. The analysis reports some scope exits with no
+    // location; the still-held acquire is the nearest real construct
+    // then, and the function's own name is the last resort.
+    Report(anchored(LocEndOfScope.isValid() ? LocEndOfScope : LocLocked),
            ("lock-discipline: '" + LockName + "' (" + Kind +
             ") is not consistently held/released across every "
             "control-flow path")
                .str());
   }
 
+private:
+  /// The analysis reports some facts (end-of-scope removals among
+  /// them) with no concrete location; the diagnostic engine requires a
+  /// valid one, so those anchor to the function's own name instead of
+  /// being dropped.
+  SourceLocation anchored(SourceLocation Loc) const {
+    return Loc.isValid() ? Loc : FunctionLoc;
+  }
+
   const std::function<void(SourceLocation, llvm::StringRef)> &Report;
+  SourceLocation FunctionLoc;
 };
 
 } // namespace
@@ -137,7 +154,7 @@ void checkLockDiscipline(
   clang::AnalysisDeclContextManager Manager(Function->getASTContext());
   clang::AnalysisDeclContext *Context = Manager.getContext(Function);
 
-  RelayHandler Handler(Report);
+  RelayHandler Handler(Report, Function->getLocation());
   threadSafety::BeforeSet *Cache = nullptr;
   threadSafety::runThreadSafetyAnalysis(*Context, Handler, &Cache);
   threadSafety::threadSafetyCleanup(Cache);

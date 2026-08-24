@@ -15,8 +15,8 @@
 // narrowed index window is not a subset of the array's valid window,
 // the out-of-bounds axis's definedness premise is undischarged —
 // undetermined naming out-of-bounds-array-index. A narrowed window that
-// fits inside [0, size-1] determines the subscript defined, and stays
-// silent, mirroring GuardedDivide's silent-on-discharged-premise shape.
+// fits inside [0, size-1] determines the subscript defined, and emits no diagnostic,
+// mirroring GuardedDivide's satisfied-premise shape.
 //
 //===----------------------------------------------------------------------===//
 
@@ -39,7 +39,7 @@ namespace clang::tidy::refined {
 /// fixed-width signed integer ParmVarDecl, but ONLY when the index's
 /// window (narrowed by any enclosing if-guard comparisons) is not a
 /// subset of the array's valid window [0, size-1]. Loc is the
-/// subscript expression's own getBeginLoc(). Silent when the narrowed
+/// subscript expression's own getBeginLoc(). Emits no diagnostic when the narrowed
 /// index window fits inside [0, size-1] (the subscript is determined
 /// defined). Message names the blocking construct:
 /// "out-of-bounds-array-index" when the index's window is not a

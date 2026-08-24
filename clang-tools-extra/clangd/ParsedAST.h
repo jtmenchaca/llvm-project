@@ -27,6 +27,7 @@
 #include "Preamble.h"
 #include "clang-include-cleaner/Record.h"
 #include "support/Path.h"
+#include "../clang-tidy/refined/RefinedWindows.h"
 #include "clang/Frontend/FrontendAction.h"
 #include "clang/Lex/Preprocessor.h"
 #include "clang/Tooling/Syntax/Tokens.h"
@@ -128,6 +129,18 @@ public:
                  SmallVector<const CXXConstructorDecl *, 1>>
       ForwardingToConstructorCache;
 
+  /// Every window the refined/ clang-tidy checks determined while
+  /// building this AST — filled by build() right after CTFinder.matchAST()
+  /// runs and before the check instances that computed them are
+  /// destroyed (they are stack-local to build()). Hover.cpp reads this
+  /// back by source range to splice a window into the hovered type's
+  /// text; empty when no refined-check ran (KernelPath unset, the check
+  /// not enabled, or clang-tidy's own batch driver, which never installs
+  /// a sink at all — see RefinedWindows.h).
+  llvm::ArrayRef<clang::tidy::refined::RefinedWindow> getRefinedWindows() const {
+    return RefinedWindows;
+  }
+
 private:
   ParsedAST(PathRef TUPath, llvm::StringRef Version,
             std::shared_ptr<const PreambleData> Preamble,
@@ -167,6 +180,9 @@ private:
   IncludeStructure Includes;
   include_cleaner::PragmaIncludes PI;
   std::unique_ptr<HeuristicResolver> Resolver;
+  /// Filled by build() via the RefinedWindowSink it installs around
+  /// CTFinder.matchAST() — see getRefinedWindows()'s own doc comment.
+  std::vector<clang::tidy::refined::RefinedWindow> RefinedWindows;
 };
 
 } // namespace clangd

@@ -21,6 +21,7 @@
 #ifndef LLVM_CLANG_TOOLS_EXTRA_REFINED_KERNELSEAM_H
 #define LLVM_CLANG_TOOLS_EXTRA_REFINED_KERNELSEAM_H
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -65,6 +66,15 @@ public:
   std::optional<std::string> Ask2(const std::string &Symbol,
                                    const std::string &First,
                                    const std::string &Second);
+
+  /// Process-wide instrumentation totals, summed across every seam:
+  /// nanoseconds spent inside Ask1/Ask2 round trips, the ask count,
+  /// and nanoseconds spent constructing seams (dlopen + symbol
+  /// resolution + init_lean_wasm). The refined-check.Timing option
+  /// reads these at end of translation unit.
+  static uint64_t TotalAskNanos();
+  static uint64_t TotalAskCount();
+  static uint64_t TotalInitNanos();
 
 private:
   class Impl;

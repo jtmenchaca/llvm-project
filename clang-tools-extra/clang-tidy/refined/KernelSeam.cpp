@@ -8,6 +8,8 @@
 
 #include "KernelSeam.h"
 
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdlib>
 #include <deque>
@@ -47,6 +49,14 @@ const char *const TwoArgSymbols[] = {
     "kernel_seq_ends_with",   "kernel_seq_includes",
     "kernel_members",
 };
+// kernel_seq_subset was already present in this list before
+// DeclaredJudgment.cpp's declare.5/declare.7 Size-window judgment was
+// built (it names a real kernel_wrapper.c export, refined_seq_subset) —
+// that judgment ended up deciding a flowing string LITERAL's length
+// (StringLiteral::getLength(), a compile-time constant) directly against
+// the declared window, with no kernel ask needed, so this symbol is not
+// actually consumed by that unit; it stays here for kernel_member's own
+// two-argument shape and any future sequence-containment ask.
 const unsigned NumTwoArgSymbols =
     sizeof(TwoArgSymbols) / sizeof(TwoArgSymbols[0]);
 
@@ -70,15 +80,31 @@ struct Request {
   std::promise<std::optional<std::string>> Out;
 };
 
+/// Process-wide instrumentation totals across every seam: time inside
+/// Ask1/Ask2 round trips, the ask count, and time constructing seams
+/// (dlopen + symbol resolution + init_lean_wasm). Read by the
+/// refined-check.Timing option at end of translation unit.
+std::atomic<uint64_t> AskNanosTotal{0};
+std::atomic<uint64_t> AskCountTotal{0};
+std::atomic<uint64_t> InitNanosTotal{0};
+
+uint64_t nanosSince(std::chrono::steady_clock::time_point Started) {
+  return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   std::chrono::steady_clock::now() - Started)
+                                   .count());
+}
+
 } // namespace
 
 class KernelSeam::Impl {
 public:
   explicit Impl(std::string DylibPath) : DylibPath(std::move(DylibPath)) {
+    const auto Started = std::chrono::steady_clock::now();
     std::promise<bool> ReadyPromise;
     std::future<bool> ReadyFuture = ReadyPromise.get_future();
     Owner = std::thread(&Impl::serve, this, std::move(ReadyPromise));
     Live = ReadyFuture.get();
+    InitNanosTotal.fetch_add(nanosSince(Started), std::memory_order_relaxed);
   }
 
   ~Impl() {
@@ -111,6 +137,7 @@ private:
                                       bool TwoArgs) {
     if (!Live)
       return std::nullopt;
+    const auto Started = std::chrono::steady_clock::now();
 
     auto Req = std::make_shared<Request>();
     Req->Symbol = Symbol;
@@ -124,7 +151,10 @@ private:
       Queue.push_back(Req);
     }
     QueueCV.notify_all();
-    return Answer.get();
+    std::optional<std::string> Result = Answer.get();
+    AskNanosTotal.fetch_add(nanosSince(Started), std::memory_order_relaxed);
+    AskCountTotal.fetch_add(1, std::memory_order_relaxed);
+    return Result;
   }
 
   /// Runs entirely on the owner thread: dlopen, resolve every
@@ -171,7 +201,13 @@ private:
       }
       Req->Out.set_value(answer(*Req));
     }
-    dlclose(Handle);
+    // NEVER dlclose a dylib whose Lean runtime initialized: the
+    // runtime registers thread- and process-lifetime state (TSD
+    // destructors among it), and unloading the code they live in is
+    // outside its contract — the handle stays mapped for the process's
+    // lifetime, the same never-unload contract the Go bridge keeps.
+    // (The failure path above, before init_lean_wasm ever ran, still
+    // dlcloses — nothing was initialized there.)
     Handle = nullptr;
   }
 
@@ -253,6 +289,18 @@ std::optional<std::string> KernelSeam::Ask2(const std::string &Symbol,
                                              const std::string &First,
                                              const std::string &Second) {
   return TheImpl->Ask2(Symbol, First, Second);
+}
+
+uint64_t KernelSeam::TotalAskNanos() {
+  return AskNanosTotal.load(std::memory_order_relaxed);
+}
+
+uint64_t KernelSeam::TotalAskCount() {
+  return AskCountTotal.load(std::memory_order_relaxed);
+}
+
+uint64_t KernelSeam::TotalInitNanos() {
+  return InitNanosTotal.load(std::memory_order_relaxed);
 }
 
 } // namespace clang::tidy::refined

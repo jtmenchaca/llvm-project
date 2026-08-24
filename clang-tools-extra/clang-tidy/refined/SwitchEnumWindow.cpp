@@ -9,6 +9,7 @@
 #include "SwitchEnumWindow.h"
 #include "EnumWindow.h"
 #include "KernelSeam.h"
+#include "RefinedWindows.h"
 #include "WindowNarrowing.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
@@ -45,6 +46,7 @@ public:
     const clang::SwitchStmt *Switch;
     const clang::EnumDecl *Enum;
     std::vector<int64_t> CaseValues;
+    const clang::Expr *Condition;
   };
 
   explicit SwitchCollector(clang::ASTContext &Context) : Context(Context) {}
@@ -78,7 +80,8 @@ public:
         continue;
       }
       clang::Expr::EvalResult Result;
-      if (!Case->getLHS()->EvaluateAsInt(Result, Context)) {
+      if (Case->getLHS()->isValueDependent() ||
+          !Case->getLHS()->EvaluateAsInt(Result, Context)) {
         EveryLabelEvaluated = false;
         continue;
       }
@@ -88,7 +91,7 @@ public:
     if (!HasDefault || !EveryLabelEvaluated || CaseValues.empty())
       return true;
 
-    Switches.push_back({Switch, Enum, std::move(CaseValues)});
+    Switches.push_back({Switch, Enum, std::move(CaseValues), Cond});
     return true;
   }
 
@@ -166,11 +169,19 @@ void checkSwitchEnumWindows(
     // nothing downstream reads a per-arm window yet — but building it is
     // what "the construct is modeled" means for this unit: the residual
     // CAN be spelled, not merely asserted). The construct is modeled:
-    // stay silent, mirroring GuardedDivide's
-    // silent-on-discharged-premise shape.
+    // emit no diagnostic, mirroring GuardedDivide's
+    // satisfied-premise shape. The determined interval fact the position
+    // store can carry is *Window itself — the switch condition's own
+    // confirmed admissible range. The residual (Window minus the
+    // case-label oneOf) is a difference form, not an interval, so it
+    // stays a wire string rather than folding into a SignedWindow —
+    // the same reasoning GuardedDivide.cpp's determined-path comment
+    // gives for its own excluded-value case.
     std::string ResidualWire =
         windowMinusOneOfWire(Window->Lo, Window->Hi, Found.CaseValues);
     (void)ResidualWire;
+    recordRefinedWindow(Found.Condition->getSourceRange(), *Window,
+                        Found.Enum->getIntegerType().getAsString());
   }
 }
 

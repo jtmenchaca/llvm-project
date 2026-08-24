@@ -25,6 +25,7 @@
 #define LLVM_CLANG_TOOLS_EXTRA_REFINED_WINDOWNARROWING_H
 
 #include "clang/Basic/LLVM.h"
+#include "clang/Basic/SourceLocation.h"
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -32,9 +33,11 @@
 
 namespace clang {
 class ASTContext;
+class CompoundStmt;
 class Expr;
 class ParmVarDecl;
 class QualType;
+class VarDecl;
 } // namespace clang
 
 namespace clang::tidy::refined {
@@ -73,6 +76,14 @@ const clang::ParmVarDecl *signedParam(const clang::Expr *E);
 /// The integer literal an expression names, or nothing.
 std::optional<int64_t> integerLiteralValue(const clang::Expr *E);
 
+/// The integer members of a local const sequence's own brace
+/// initializer — a C array, `std::array allowed{1, 2, 3}`, and the
+/// `std::vector<int32_t> v{1, 2, 3}` construction wrapping alike.
+/// std::nullopt the moment any element is not a plain integer literal
+/// — all-or-nothing, never a partial member list.
+std::optional<std::vector<int64_t>>
+localArrayLiteralMembers(const clang::Expr *E);
+
 /// One comparison of Param against an integer literal, read as the
 /// bound it puts on Param's window when the comparison is TRUE.
 /// `param >= 1` lifts the low bound to 1, `param <= 100` drops the
@@ -94,6 +105,107 @@ bool applyComparisonBound(const clang::Expr *Cond,
 bool narrowWindowByCondition(const clang::Expr *Cond,
                              const clang::ParmVarDecl *Param,
                              SignedWindow &Window);
+
+/// The FALSE side of the same reading: what Cond being false proves
+/// about Param's window. De Morgan over `||` (¬(a || b) proves both
+/// complements — [expr.log.or]), `!` flips back to the true side, and a
+/// single comparison narrows by its complemented operator (`x < lo`
+/// false proves `x >= lo`). `&&` under falsity proves no single window
+/// (either conjunct alone could have failed) and narrows nothing.
+bool narrowWindowByConditionFalse(const clang::Expr *Cond,
+                                  const clang::ParmVarDecl *Param,
+                                  SignedWindow &Window);
+
+/// Derives a LOCAL VarDecl's SignedWindow at a use site by reading its
+/// declaration initializer and every reaching assignment inside Body
+/// (the enclosing function's own top-level CompoundStmt — the same
+/// "mirrors the fixture's own shape, not a general dominance
+/// computation" scope hasDominatingZeroGuard (GuardedDivide.cpp)
+/// already takes) that textually precedes UseLoc. Each contributed
+/// value is the RHS's own literal (integerLiteralValue), or — when the
+/// RHS is itself a DeclRefExpr naming a ParmVarDecl signedIntegerWindow
+/// accepts — that parameter's window, narrowed by any comparisons an
+/// enclosing single-level if-guard proves on it
+/// (narrowWindowByCondition), the same read SignedOverflow.cpp's
+/// operand-reading already performs for a bare parameter. An
+/// assignment (or the declaration's own initializer) sitting directly
+/// in Body's statement list REPLACES every value contributed before
+/// it (sequential reassignment: a later plain assignment supersedes,
+/// it does not join with, an earlier one). An assignment sitting
+/// inside a single-level `if`'s THEN-branch (no nested if, no loop
+/// inside that branch) JOINS with the value the declaration/prior
+/// assignment already carries: the branch may or may not run, so the
+/// use site's window is the hull of the pre-if value and the
+/// then-branch's assigned value ([min(Lo,Lo'), max(Hi,Hi')]) — an
+/// `else` branch, if present, replaces the same way a plain assignment
+/// does rather than joining a second time. Nothing after UseLoc is
+/// read.
+///
+/// Declines (returns std::nullopt), naming exactly the shapes this
+/// does not attempt rather than approximating them:
+///   - Var has no initializer at its declaration (an uninitialized
+///     local's value is not a window this can derive).
+///   - Var is declared or assigned inside a loop (for/while/do), or
+///     inside an if nested two levels deep, or inside a nested
+///     function/lambda — this reads straight-line code and a single
+///     level of if-branching only, the shape narrow_sum's own row
+///     states, not a general control-flow join.
+///   - Var's address is ever taken (`&Var`) anywhere in Body — an
+///     aliased local's value may change through the alias between any
+///     two statements this walk reads as sequential, so no assignment
+///     list read here is trustworthy.
+///   - Any assignment's RHS is neither an integer literal nor a bare
+///     signed-integer ParmVarDecl read (e.g. a call result, another
+///     local, a compound expression) — the value such an assignment
+///     contributes is not one of the two shapes this reads.
+///   - A compound assignment (`b += 1`) or increment/decrement
+///     (`b++`) — only plain `=` assignment is read.
+std::optional<SignedWindow>
+localVarWindowAtUse(clang::ASTContext &Context, const clang::CompoundStmt &Body,
+                     const clang::VarDecl &Var, clang::SourceLocation UseLoc);
+
+/// A fixed-width signed integer PARAMETER's window at one use site
+/// inside Body — the parameter-operand analogue of localVarWindowAtUse
+/// (which reads a LOCAL's window instead). Starts from Param's declared
+/// type window (signedIntegerWindow) and narrows it by every guard that
+/// DOMINATES Use, in the same two shapes GuardedDivide.cpp's own guard
+/// search and LoopWalk.cpp's dominatingLowerBoundGuard each already
+/// read on their own terms, composed here into one two-sided window:
+///
+///   - THEN-BRANCH ENCLOSURE: every `if` whose condition is a
+///     `narrowWindowByCondition`-readable comparison (or `&&` of them)
+///     and whose THEN-branch's source range contains Use — the same
+///     "top-level if, use inside the then-branch" shape
+///     GuardedDivide.cpp's DivisionCollector::TraverseIfStmt collects
+///     as EnclosingConditions while walking down to a division. Each
+///     such condition holds wherever Use sits, so each narrows Param's
+///     running window via narrowWindowByCondition.
+///   - EARLY-RETURN GUARD: every top-level `if (Param <op> literal) {
+///     return ...; }` (no `else`) preceding Use in Body's own statement
+///     list — LoopWalk.cpp's dominatingLowerBoundGuard/
+///     earlyReturnContributionOf shape, generalized here from a
+///     lower-bound-only fold to the full two-sided narrowing
+///     applyComparisonBound already knows: the guard's own condition
+///     reading FALSE on the fall-through is the same bound as the
+///     NEGATED comparison reading TRUE, so the negated opcode is fed
+///     through the same applyComparisonBound table
+///     StatementWalk.cpp's own loop-exit reading already uses for
+///     exactly this negation.
+///
+/// Both shapes are read over Body's own top-level statement list only
+/// (mirrors the fixture's own shape, not a general dominance
+/// computation — the same scope hasDominatingZeroGuard and
+/// dominatingLowerBoundGuard already take): a guard nested inside
+/// another block does not contribute, and neither does one appearing
+/// AFTER Use. Returns std::nullopt only when Param's own declared type
+/// is not a fixed-width signed integer (signedIntegerWindow's own
+/// decline) — an UNGUARDED parameter still returns its full declared
+/// type window, exactly as it does today, so every existing caller's
+/// behavior is unchanged for a bare parameter with no dominating guard.
+std::optional<SignedWindow>
+guardedParamWindowAtUse(const clang::ParmVarDecl &Param,
+                         const clang::CompoundStmt &Body,
+                         clang::SourceLocation Use);
 
 /// The wire literal for the window Lo..Hi, integer, as an
 /// atLeast/atMost/integer conjunction — encodeEnclosure's own shape

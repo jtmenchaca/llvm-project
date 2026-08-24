@@ -8,6 +8,7 @@
 
 #include "GuardedDivide.h"
 #include "KernelSeam.h"
+#include "RefinedWindows.h"
 #include "WindowNarrowing.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
@@ -263,11 +264,21 @@ void checkGuardedDivides(
     if (Answer->find(R"("disjoint":true)") == std::string::npos) {
       Report(Loc, "undetermined: division-by-a-window-admitting-zero (the "
                   "kernel did not confirm the guarded window excludes 0)");
+      continue;
     }
     // disjoint:true — the guard is confirmed to discharge the
-    // division axis's definedness premise. Determined defined: stay
-    // silent, mirroring checkBandPremises' silent-on-satisfied-premise
-    // shape.
+    // division axis's definedness premise. Determined defined: emit no diagnostic,
+    // mirroring checkBandPremises' satisfied-premise
+    // shape. What the position store records is the plain enclosure
+    // window the walk itself proved (Narrowed, when a comparison guard
+    // narrowed it, else the parameter's own type window) — the interval
+    // SignedWindow can state exactly. The confirmed "and 0 is excluded"
+    // fact is a difference-form statement (windowMinusZeroWire), not an
+    // interval, so it is not folded into this [Lo, Hi] record; the
+    // store carries only what a plain window can say soundly.
+    SignedWindow Determined = NarrowedByEnclosure ? Narrowed : Found.Window;
+    recordRefinedWindow(Found.Divisor->getSourceRange(), Determined,
+                        Found.Divisor->getType().getAsString());
   }
 }
 

@@ -8,6 +8,7 @@
 
 #include "Hover.h"
 
+#include "../clang-tidy/refined/RefinedWindows.h"
 #include "AST.h"
 #include "CodeCompletionStrings.h"
 #include "Config.h"
@@ -39,6 +40,7 @@
 #include "clang/AST/OperationKinds.h"
 #include "clang/AST/PrettyPrinter.h"
 #include "clang/AST/RecordLayout.h"
+#include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/AST/Type.h"
 #include "clang/Basic/CharInfo.h"
 #include "clang/Basic/LLVM.h"
@@ -652,6 +654,166 @@ std::string synthesizeDocumentation(const ASTContext &Ctx,
   }
 
   return {};
+}
+
+/// The window text spliced after a host type, e.g. "int32_t divisor" ->
+/// "int32_t divisor {1 <= x <= 100}". The glyphs (<= as U+2264 LESS-THAN
+/// OR EQUAL TO, x as U+1D465 MATHEMATICAL ITALIC SMALL X) are copied
+/// verbatim from refined-ts-go/internal/refinedts/refinementsets/
+/// format_for_hover.go's own hoverValue ("\U0001D465") and chain()
+/// bound operators ("≤") -- the one glyph vocabulary every adapter's
+/// hover formatter rules, so a C++ divisor window reads in the same
+/// register as the TypeScript one.
+std::string refinedWindowSuffix(const clang::tidy::refined::SignedWindow &W) {
+  std::string Result;
+  llvm::raw_string_ostream OS(Result);
+  OS << "{" << W.Lo << " ≤ \U0001D465 ≤ " << W.Hi << "}";
+  return Result;
+}
+
+/// Finds the RefinedWindow the refined/ clang-tidy checks recorded at
+/// exactly Range, if any -- AST.getRefinedWindows() is empty whenever no
+/// refined-check ran (see ParsedAST::getRefinedWindows's own doc), so
+/// this is a no-op lookup in that case rather than a special path.
+const clang::tidy::refined::RefinedWindow *
+findRefinedWindow(ParsedAST &AST, clang::SourceRange Range) {
+  for (const auto &W : AST.getRefinedWindows()) {
+    if (W.Range == Range)
+      return &W;
+  }
+  return nullptr;
+}
+
+/// Finds the EnumDecl, if any, whose own printed type spells exactly
+/// Sort -- the same default QualType::getAsString() spelling
+/// EnumeratorSet.cpp's CaseArmCollector writes into RefinedWindow::Sort
+/// for a case-arm singleton (Ref->getType().getAsString()), so a match
+/// here reads back the identical string the recorder produced, no
+/// PrintingPolicy divergence possible. A TranslationUnitDecl-rooted
+/// search, the same shape unittests/IncludeCleanerTests.cpp and
+/// unittests/TestTU.cpp already use to resolve a Decl by name from an
+/// AST with no faster index at hand.
+class EnumByPrintedTypeFinder
+    : public clang::RecursiveASTVisitor<EnumByPrintedTypeFinder> {
+public:
+  explicit EnumByPrintedTypeFinder(llvm::StringRef Sort) : Sort(Sort) {}
+
+  bool VisitEnumDecl(clang::EnumDecl *Enum) {
+    // The recorder's Sort is the default-policy spelling of the
+    // scrutinee's type — "enum Level" or "Level" depending on the
+    // policy; compare on the declaration's own qualified name so no
+    // type constructor is needed to reproduce the spelling.
+    llvm::StringRef Bare = Sort;
+    Bare.consume_front("enum ");
+    if (Enum->getQualifiedNameAsString() == Bare ||
+        Enum->getNameAsString() == Bare)
+      Found = Enum;
+    return true;
+  }
+
+  const clang::EnumDecl *Found = nullptr;
+
+private:
+  llvm::StringRef Sort;
+};
+
+/// "EnumName = EnumeratorName" for a singleton window, when Sort
+/// resolves to an ENUM type declaring MORE than one enumerator -- the
+/// one shape the C++ reading of "the host checker disagrees" takes
+/// (editor.3): inside a covered case arm, clang's own declared type
+/// says only the enum's bare name, which names nothing past "some
+/// <Enum> value"; the enumerator's own name is the read the type alone
+/// fails to give. EnumDecl::getNameAsString() (not Sort, and not
+/// QualType::getAsString() on the enum type again) is the LEFT side,
+/// deliberately: Sort/getAsString() both carry QualType::getAsString()'s
+/// own no-LangOptions default, which prints the "enum " keyword prefix
+/// (TypePrinter::printTagType's own SuppressTagKeyword=false default,
+/// since QualType::getAsString() builds its PrintingPolicy from a
+/// default LangOptions(), CPlusPlus=false) -- fine for the LOOKUP key
+/// (EnumByPrintedTypeFinder matches it against the identical
+/// convention), wrong for the claim's own spelling, which mirrors clang's
+/// own hover convention (bare "Level", the same name clangd's Type line
+/// shows once its own printType re-adds the SAME kind-name prefix for
+/// "extra clarity" -- an orthogonal decision this rendering does not
+/// reuse). A single-enumerator enum states nothing past what its bare
+/// type already says (the type alone already pins the one value), so it
+/// is deliberately excluded -- the same "no claim gained past the sort"
+/// reasoning format_for_hover.go's bareFunctionSpelling drop applies for
+/// the TypeScript adapter. Returns "" when Sort does not resolve to a
+/// multi-enumerator enum, OR the window is not a singleton, OR the
+/// singleton value matches no declared enumerator (should not happen for
+/// a CaseArmCollector-recorded window, since it already checked
+/// enumerator membership at record time, but a plain-int singleton
+/// sharing the same Sort string by coincidence is a real, intended miss
+/// here).
+std::string enumeratorClaimFor(clang::ASTContext &Context,
+                               const clang::tidy::refined::RefinedWindow &W) {
+  if (W.Window.Lo != W.Window.Hi)
+    return "";
+  EnumByPrintedTypeFinder Finder(W.Sort);
+  Finder.TraverseDecl(Context.getTranslationUnitDecl());
+  if (!Finder.Found)
+    return "";
+  const clang::EnumDecl *Enum = Finder.Found;
+  int64_t EnumeratorCount = 0;
+  for (const clang::EnumConstantDecl *EC : Enum->enumerators()) {
+    ++EnumeratorCount;
+    if (EnumeratorCount > 1)
+      break;
+  }
+  if (EnumeratorCount <= 1)
+    return "";
+  for (const clang::EnumConstantDecl *EC : Enum->enumerators()) {
+    if (EC->getInitVal().getExtValue() == W.Window.Lo)
+      return Enum->getNameAsString() + " = " + EC->getNameAsString();
+  }
+  return "";
+}
+
+/// Splices the determined window (if any) onto HI.Type, following the
+/// same append-after-host-type convention format_for_hover.go's own
+/// header comment states for the TypeScript adapter: "The editor plugin
+/// puts the text inside tsserver's own type line... appends after the
+/// host type." A hover with no HI.Type (e.g. an attribute) is untouched.
+/// Range is the DECLARATION's own source range (Decl::getSourceRange()),
+/// not the hovered use site's -- the refined/ checks record a window at
+/// the ParmVarDecl they resolved the divisor/index/condition to
+/// (WindowNarrowing.h's signedParam), and explicitReferenceTargets
+/// resolves both a declaration hover and a use-site hover back to that
+/// same Decl*, so keying the lookup by the declaration's range makes
+/// the splice appear identically at both.
+///
+/// A singleton window on a multi-enumerator ENUM position (editor.3's
+/// own C++ reading of "the host checker disagrees") renders TWO lines
+/// instead of the ordinary one-line append: the enumerator's own NAME
+/// replaces the ordinary {Lo <= x <= Hi} suffix (clang's ENUM type name
+/// alone never states which enumerator; the name is the read the type
+/// fails to give), and a second line notes clang's own declared type
+/// verbatim -- the same shape hover.go:92,98 render for the TypeScript
+/// adapter's own host-disagreement note ("*(Note: tsc type is
+/// '...')*"), spelled here as "(Note: clang type is '...')" over the
+/// plain HoverInfo::Type string this file's own pinned test
+/// (HoverTests.cpp's Hover.RefinedWindowSplice) already asserts against
+/// directly. A plain-int case-arm singleton (Sort names no enum at all)
+/// keeps the ordinary single-line splice with no note -- the type
+/// already describes it, so there is no disagreement to name.
+void spliceRefinedWindow(ParsedAST &AST, clang::SourceRange Range,
+                         HoverInfo &HI) {
+  if (!HI.Type)
+    return;
+  const clang::tidy::refined::RefinedWindow *Found =
+      findRefinedWindow(AST, Range);
+  if (!Found)
+    return;
+  std::string EnumeratorClaim =
+      enumeratorClaimFor(AST.getASTContext(), *Found);
+  if (!EnumeratorClaim.empty()) {
+    std::string DeclaredType = HI.Type->Type;
+    HI.Type->Type =
+        EnumeratorClaim + "\n(Note: clang type is '" + DeclaredType + "')";
+    return;
+  }
+  HI.Type->Type += " " + refinedWindowSuffix(Found->Window);
 }
 
 /// Generate a \p Hover object given the declaration \p D.
@@ -1382,6 +1544,7 @@ std::optional<HoverInfo> getHover(ParsedAST &AST, Position Pos,
       if (const auto *DeclToUse = pickDeclToUse(Decls)) {
         HoverCountMetric.record(1, "decl");
         HI = getHoverContents(DeclToUse, PP, Index, TB);
+        spliceRefinedWindow(AST, DeclToUse->getSourceRange(), *HI);
         // Layout info only shown when hovering on the field/class itself.
         if (DeclToUse == N->ASTNode.get<Decl>())
           addLayoutInfo(*DeclToUse, *HI);
@@ -1396,6 +1559,8 @@ std::optional<HoverInfo> getHover(ParsedAST &AST, Position Pos,
       } else if (const Expr *E = N->ASTNode.get<Expr>()) {
         HoverCountMetric.record(1, "expr");
         HI = getHoverContents(N, E, AST, PP, Index);
+        if (HI)
+          spliceRefinedWindow(AST, E->getSourceRange(), *HI);
       } else if (const Attr *A = N->ASTNode.get<Attr>()) {
         HoverCountMetric.record(1, "attribute");
         HI = getHoverContents(A, AST);

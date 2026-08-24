@@ -11,6 +11,7 @@
 #include "../clang-tidy/ClangTidyDiagnosticConsumer.h"
 #include "../clang-tidy/ClangTidyModule.h"
 #include "../clang-tidy/ClangTidyOptions.h"
+#include "../clang-tidy/refined/RefinedWindows.h"
 #include "AST.h"
 #include "CollectMacros.h"
 #include "Compiler.h"
@@ -745,11 +746,21 @@ ParsedAST::build(llvm::StringRef Filename, const ParseInputs &Inputs,
   std::vector<Decl *> ParsedDecls = Action->takeTopLevelDecls();
   // AST traversals should exclude the preamble, to avoid performance cliffs.
   Clang->getASTContext().setTraversalScope(ParsedDecls);
+  // Every window a refined/ check determines during matchAST() below is
+  // written into this sink — the checks themselves (CTChecks) are
+  // stack-local to this function and destroyed once it returns, so this
+  // is the one point where their per-TU results can still be carried
+  // forward. Uninstalled again immediately after matchAST() returns:
+  // the sink must not outlive the single matchAST() call it brackets on
+  // this thread (RefinedWindows.h's own lifetime doc).
+  tidy::refined::RefinedWindowSink RefinedSink;
   if (!CTChecks.empty()) {
     // Run the AST-dependent part of the clang-tidy checks.
     // (The preprocessor part ran already, via PPCallbacks).
     trace::Span Tracer("ClangTidyMatch");
+    tidy::refined::setActiveRefinedWindowSink(&RefinedSink);
     CTFinder.matchAST(Clang->getASTContext());
+    tidy::refined::setActiveRefinedWindowSink(nullptr);
   }
 
   // XXX: This is messy: clang-tidy checks flush some diagnostics at EOF.
@@ -779,6 +790,7 @@ ParsedAST::build(llvm::StringRef Filename, const ParseInputs &Inputs,
                    std::move(Diags), std::move(Includes), std::move(PI));
   llvm::move(getIncludeCleanerDiags(Result, Inputs.Contents, *Inputs.TFS),
              std::back_inserter(Result.Diags));
+  llvm::append_range(Result.RefinedWindows, RefinedSink.Entries());
   return std::move(Result);
 }
 

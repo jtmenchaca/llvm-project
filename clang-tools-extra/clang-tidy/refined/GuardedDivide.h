@@ -15,8 +15,8 @@
 // before the division executes, discharging the division axis's
 // definedness premise. No guard (or a guard the walk cannot read):
 // undetermined, naming division-by-a-window-admitting-zero. A
-// confirmed exclusion: the division is determined defined, and stays
-// silent — the same silent-on-success shape RefinedCheck::
+// confirmed exclusion: the division is determined defined, and emits no diagnostic —
+// the same no-diagnostic-on-success shape RefinedCheck::
 // checkBandPremises already uses for a satisfied premise.
 //
 //===----------------------------------------------------------------------===//
@@ -40,8 +40,8 @@ class KernelSeam;
 /// divisor resolves to a ParmVarDecl of a fixed-width signed integer
 /// type, but ONLY when the division is undetermined — a dominating
 /// `if (divisor == 0) { return ...; }` guard proven (via Seam) to
-/// exclude 0 from the divisor's window stays silent, mirroring
-/// RefinedCheck::checkBandPremises' silent-on-satisfied-premise shape.
+/// exclude 0 from the divisor's window emits no diagnostic, mirroring
+/// RefinedCheck::checkBandPremises' satisfied-premise shape.
 /// Loc is the division expression's own getBeginLoc(), so the
 /// diagnostic attributes to the division site rather than printing
 /// bare. Message names the blocking construct:
