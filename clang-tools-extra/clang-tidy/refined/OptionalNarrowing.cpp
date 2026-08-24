@@ -17,6 +17,7 @@
 #include "clang/AST/Stmt.h"
 #include "clang/AST/Type.h"
 #include "clang/Basic/SourceManager.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Casting.h"
 #include <string>
@@ -236,6 +237,27 @@ bool isNonEmptyGuard(const clang::Expr *Cond, const clang::ValueDecl *Var) {
   return false;
 }
 
+/// True when Cond proves Var non-empty EITHER directly (isNonEmptyGuard)
+/// OR as one conjunct of an `&&` chain — `opt && *opt >= 0 && *opt <=
+/// 10` proves opt non-empty for every conjunct, the SAME reading
+/// NullDereference.cpp's own isNonNullGuardOrConjunct takes for a raw
+/// pointer's `&&` chain, needed here for a THEN-branch-scoped read
+/// (isNonEmptyGuard's own whole-condition check misses a conjunct
+/// buried inside an `&&` when the read sits in the branch body rather
+/// than the condition itself — the condition-interior case is
+/// shortCircuitNonEmptyGuarded's own separate reading).
+bool isNonEmptyGuardOrConjunct(const clang::Expr *Cond,
+                               const clang::ValueDecl *Var) {
+  Cond = Cond->IgnoreParenImpCasts();
+  if (isNonEmptyGuard(Cond, Var))
+    return true;
+  const auto *Bin = clang::dyn_cast<clang::BinaryOperator>(Cond);
+  if (Bin && Bin->getOpcode() == clang::BO_LAnd)
+    return isNonEmptyGuardOrConjunct(Bin->getLHS(), Var) ||
+           isNonEmptyGuardOrConjunct(Bin->getRHS(), Var);
+  return false;
+}
+
 /// Derives Var's optional-state at UseLoc — declaration initializer
 /// only, no reassignment tracking (this unit's own first cut mirrors
 /// NullDereference.cpp's localVarNullStateAtUse's straight-line scope,
@@ -245,28 +267,46 @@ OptionalState localVarOptionalStateAtUse(const clang::VarDecl &Var) {
   return stateOfInitializer(Var);
 }
 
+/// True when Use's own BEGIN location falls within E's own
+/// [begin,end] location span — read by SOURCE LOCATION via SM rather
+/// than by AST tree containment (SourceRange::fullyContains), which
+/// sidesteps any wrapper node (an ImplicitCastExpr, e.g.) whose own
+/// range might not align exactly with the raw subtree an AST-shape
+/// assumption expects. The SAME technique NullDereference.cpp's own
+/// flattenLAndChain-based shortCircuitNonNullGuarded uses for its
+/// flat leaf list, applied here per Lhs/Rhs pair instead of a
+/// flattened list (this reader's own `||`/De Morgan arm still needs
+/// the Lhs/Rhs tree structure, so it is not flattened the same way).
+bool locationWithin(const clang::Expr *Use, const clang::Expr *E,
+                    clang::SourceManager &SM) {
+  clang::SourceLocation UseLoc = Use->getBeginLoc();
+  return !SM.isBeforeInTranslationUnit(UseLoc, E->getBeginLoc()) &&
+         !SM.isBeforeInTranslationUnit(E->getEndLoc(), UseLoc);
+}
+
 /// Mirrors NullDereference.cpp's hasDominatingNonNullGuard exactly,
 /// A deref sitting INSIDE a condition, guarded by the condition's own
 /// short-circuit: `opt.has_value() && <B using *opt>` evaluates B only
 /// under a held gate ([expr.log.and]), and `!opt.has_value() || <B>`
 /// only under the same gate ([expr.log.or]: the second operand is
 /// evaluated only if the first is false). Recurses into whichever side
-/// holds the use, so nested conjunctions inside the disjunct read too.
+/// holds the use (read by locationWithin's own SM-based test), so
+/// nested conjunctions inside the disjunct read too.
 bool shortCircuitNonEmptyGuarded(const clang::Expr *Cond,
                                   const clang::Expr *Use,
-                                  const clang::ValueDecl *Var) {
+                                  const clang::ValueDecl *Var,
+                                  clang::SourceManager &SM) {
   Cond = Cond->IgnoreParenImpCasts();
   const auto *Bin = clang::dyn_cast<clang::BinaryOperator>(Cond);
   if (!Bin)
     return false;
   const clang::Expr *Lhs = Bin->getLHS();
   const clang::Expr *Rhs = Bin->getRHS();
-  const bool UseInRhs =
-      Rhs->getSourceRange().fullyContains(Use->getSourceRange());
+  const bool UseInRhs = locationWithin(Use, Rhs, SM);
   if (Bin->getOpcode() == clang::BO_LAnd && UseInRhs) {
     if (isNonEmptyGuard(Lhs, Var))
       return true;
-    return shortCircuitNonEmptyGuarded(Rhs, Use, Var);
+    return shortCircuitNonEmptyGuarded(Rhs, Use, Var, SM);
   }
   if (Bin->getOpcode() == clang::BO_LOr && UseInRhs) {
     const auto *Not =
@@ -274,39 +314,130 @@ bool shortCircuitNonEmptyGuarded(const clang::Expr *Cond,
     if (Not && Not->getOpcode() == clang::UO_LNot &&
         isNonEmptyGuard(Not->getSubExpr(), Var))
       return true;
-    return shortCircuitNonEmptyGuarded(Rhs, Use, Var);
+    return shortCircuitNonEmptyGuarded(Rhs, Use, Var, SM);
   }
-  if (Lhs->getSourceRange().fullyContains(Use->getSourceRange()))
-    return shortCircuitNonEmptyGuarded(Lhs, Use, Var);
+  if (locationWithin(Use, Lhs, SM))
+    return shortCircuitNonEmptyGuarded(Lhs, Use, Var, SM);
   if (UseInRhs)
-    return shortCircuitNonEmptyGuarded(Rhs, Use, Var);
+    return shortCircuitNonEmptyGuarded(Rhs, Use, Var, SM);
   return false;
 }
 
 /// substituting isNonEmptyGuard for isNonNullGuard.
 bool hasDominatingNonEmptyGuard(const clang::Stmt *Node, const clang::Expr *Use,
-                                 const clang::ValueDecl *Var) {
+                                 const clang::ValueDecl *Var,
+                                 clang::SourceManager &SM) {
   if (Node == Use)
     return false;
   if (const auto *If = clang::dyn_cast<clang::IfStmt>(Node)) {
     if (If->getCond() &&
         If->getCond()->getSourceRange().fullyContains(Use->getSourceRange()))
-      return shortCircuitNonEmptyGuarded(If->getCond(), Use, Var);
+      return shortCircuitNonEmptyGuarded(If->getCond(), Use, Var, SM);
     if (If->getThen() &&
         If->getThen()->getSourceRange().fullyContains(Use->getSourceRange())) {
-      if (isNonEmptyGuard(If->getCond(), Var))
+      if (isNonEmptyGuardOrConjunct(If->getCond(), Var))
         return true;
-      return hasDominatingNonEmptyGuard(If->getThen(), Use, Var);
+      return hasDominatingNonEmptyGuard(If->getThen(), Use, Var, SM);
     }
     if (If->getElse() &&
         If->getElse()->getSourceRange().fullyContains(Use->getSourceRange()))
-      return hasDominatingNonEmptyGuard(If->getElse(), Use, Var);
+      return hasDominatingNonEmptyGuard(If->getElse(), Use, Var, SM);
     return false;
   }
   if (const auto *Compound = clang::dyn_cast<clang::CompoundStmt>(Node)) {
     for (const clang::Stmt *Child : Compound->body())
       if (Child->getSourceRange().fullyContains(Use->getSourceRange()))
-        return hasDominatingNonEmptyGuard(Child, Use, Var);
+        return hasDominatingNonEmptyGuard(Child, Use, Var, SM);
+  }
+  return false;
+}
+
+/// True when Cond is `!opt` (Var's own truthiness, negated) or
+/// `!opt.has_value()` — the early-exit guard's own condition shape
+/// `if (!opt) return ...;` takes, mirroring NullDereference.cpp's
+/// isNullGuard complemented for either non-empty-guard spelling
+/// isNonEmptyGuard itself reads.
+bool isEmptyGuard(const clang::Expr *Cond, const clang::ValueDecl *Var) {
+  const auto *Not =
+      clang::dyn_cast<clang::UnaryOperator>(Cond->IgnoreParenImpCasts());
+  if (!Not || Not->getOpcode() != clang::UO_LNot)
+    return false;
+  return isNonEmptyGuard(Not->getSubExpr(), Var);
+}
+
+/// True when Then unconditionally leaves the function — a bare
+/// `return`, or a compound `{ ...; return ...; }` whose LAST statement
+/// is a return (any number of statements before it: a declaration, an
+/// assignment, ... — the block still always leaves the function on
+/// exit, since nothing after a return statement can run and control
+/// falls off the compound's own end exactly when its last statement's
+/// own control does). GuardedDivide.cpp's/NullDereference.cpp's own
+/// original thenAlwaysReturns required the return to be the ONE AND
+/// ONLY statement (Compound->size() == 1) — correct for their own
+/// fixtures' single-statement guard bodies, but A5.guard.eq's own
+/// `if (!opt.has_value()) { Widened w{...}; return w; }` is a
+/// TWO-statement block (a declaration then a return), which that
+/// narrower check misses entirely — this reader checks the block's
+/// OWN LAST statement instead of its element count.
+bool thenAlwaysReturns(const clang::Stmt *Then) {
+  if (clang::isa<clang::ReturnStmt>(Then))
+    return true;
+  if (const auto *Compound = clang::dyn_cast<clang::CompoundStmt>(Then)) {
+    return !Compound->body_empty() &&
+           clang::isa<clang::ReturnStmt>(*Compound->body_rbegin());
+  }
+  return false;
+}
+
+/// True when an early-exit guard `if (!opt) return ...;` (or
+/// `if (!opt.has_value()) return ...;`, no `else`) dominates Use inside
+/// Body's own top-level statement list — mirrors
+/// NullDereference.cpp's own hasDominatingNullExitGuard exactly,
+/// substituting the empty-guard reading for the null one.
+bool hasDominatingEmptyExitGuard(const clang::CompoundStmt &Body,
+                                 const clang::Expr *Use,
+                                 const clang::ValueDecl *Var,
+                                 clang::SourceManager &SM) {
+  for (const clang::Stmt *S : Body.body()) {
+    const auto *If = clang::dyn_cast<clang::IfStmt>(S);
+    if (!If || If->getElse() || !If->getThen())
+      continue;
+    if (!isEmptyGuard(If->getCond(), Var) || !thenAlwaysReturns(If->getThen()))
+      continue;
+    if (SM.isBeforeInTranslationUnit(If->getEndLoc(), Use->getBeginLoc()))
+      return true;
+  }
+  return false;
+}
+
+/// Walks Body's own top-level compound statement for an
+/// `if (!opt.has_value())`/`if (!opt)` guard (isEmptyGuard) whose
+/// THEN-branch contains Use — the decided-empty mirror of
+/// hasDominatingNonEmptyGuard/NullDereference.cpp's own
+/// hasDominatingEqualityNullGuard: inside that branch, opt IS empty by
+/// the condition's own truth, a fully-known fact (A5.guard.eq's own
+/// "opt is nullopt on this arm" wording).
+bool hasDominatingEmptyBranchGuard(const clang::Stmt *Node,
+                                   const clang::Expr *Use,
+                                   const clang::ValueDecl *Var) {
+  if (Node == Use)
+    return false;
+  if (const auto *If = clang::dyn_cast<clang::IfStmt>(Node)) {
+    if (If->getThen() &&
+        If->getThen()->getSourceRange().fullyContains(Use->getSourceRange())) {
+      if (isEmptyGuard(If->getCond(), Var))
+        return true;
+      return hasDominatingEmptyBranchGuard(If->getThen(), Use, Var);
+    }
+    if (If->getElse() &&
+        If->getElse()->getSourceRange().fullyContains(Use->getSourceRange()))
+      return hasDominatingEmptyBranchGuard(If->getElse(), Use, Var);
+    return false;
+  }
+  if (const auto *Compound = clang::dyn_cast<clang::CompoundStmt>(Node)) {
+    for (const clang::Stmt *Child : Compound->body())
+      if (Child->getSourceRange().fullyContains(Use->getSourceRange()))
+        return hasDominatingEmptyBranchGuard(Child, Use, Var);
   }
   return false;
 }
@@ -324,20 +455,37 @@ bool isRootedAtThis(const clang::Expr *E) {
   return false;
 }
 
+/// The three read-site SHAPES this unit's message composition
+/// distinguishes, per the fixtures' own designated wording: `*opt`
+/// (Star), `opt->member` (Arrow — the fixtures name the accessed
+/// member in the message, A5.xfer.chain's own "opt->a without a
+/// presence guard is refused"), `opt.value()` (Value — its own \throws
+/// clause gets its own wording, A5.sink.assign/A5.xfer.unwrap's own
+/// "opt.value() without a presence guard throws bad_optional_access").
+enum class OptionalReadShape { Star, Arrow, Value };
+
 /// Every operator*()/operator->() call on a recognized std::optional<T>
 /// receiver — a CXXOperatorCallExpr, the same overloaded-operator shape
 /// NullDereference.cpp's own DereferenceCollector reads for a smart
 /// pointer. has_value()/operator bool() calls are never collected here
 /// — they are read directly by isNonEmptyGuard as the GUARD shape, not
-/// a value-read site.
+/// a value-read site. An arrow call feeding a MemberExpr (`opt->a`) is
+/// collected via VisitMemberExpr instead (Member's own MemberDecl
+/// carries the accessed name the fixtures' own wording needs) — this
+/// visitor tracks which operator-> calls were already claimed that way
+/// (ClaimedArrowCalls) and skips them here, since
+/// RecursiveASTVisitor visits the outer MemberExpr before its inner
+/// base call.
 class OptionalReadCollector
     : public clang::RecursiveASTVisitor<OptionalReadCollector> {
 public:
-  bool VisitCXXOperatorCallExpr(clang::CXXOperatorCallExpr *Call) {
-    if (Call->getOperator() != clang::OO_Star &&
-        Call->getOperator() != clang::OO_Arrow)
+  bool VisitMemberExpr(clang::MemberExpr *Member) {
+    if (!Member->isArrow())
       return true;
-    if (Call->getNumArgs() != 1)
+    const auto *Call = clang::dyn_cast<clang::CXXOperatorCallExpr>(
+        Member->getBase()->IgnoreParenImpCasts());
+    if (!Call || Call->getOperator() != clang::OO_Arrow ||
+        Call->getNumArgs() != 1)
       return true;
     const clang::Expr *Receiver = Call->getArg(0);
     if (!isOptionalRecord(
@@ -345,7 +493,31 @@ public:
       return true;
     if (isRootedAtThis(Receiver))
       return true;
-    Sites.push_back({Call, Receiver});
+    ClaimedArrowCalls.insert(Call);
+    Sites.push_back({Member, Receiver, OptionalReadShape::Arrow,
+                     simpleName(Member->getMemberDecl()).str()});
+    return true;
+  }
+
+  bool VisitCXXOperatorCallExpr(clang::CXXOperatorCallExpr *Call) {
+    if (Call->getOperator() != clang::OO_Star &&
+        Call->getOperator() != clang::OO_Arrow)
+      return true;
+    if (Call->getNumArgs() != 1)
+      return true;
+    if (Call->getOperator() == clang::OO_Arrow &&
+        ClaimedArrowCalls.contains(Call))
+      return true; // already collected via the enclosing MemberExpr.
+    const clang::Expr *Receiver = Call->getArg(0);
+    if (!isOptionalRecord(
+            Receiver->IgnoreParenImpCasts()->getType()->getAsCXXRecordDecl()))
+      return true;
+    if (isRootedAtThis(Receiver))
+      return true;
+    OptionalReadShape Shape = Call->getOperator() == clang::OO_Star
+                                  ? OptionalReadShape::Star
+                                  : OptionalReadShape::Arrow;
+    Sites.push_back({Call, Receiver, Shape, ""});
     return true;
   }
 
@@ -362,11 +534,20 @@ public:
       return true;
     if (isRootedAtThis(Receiver))
       return true;
-    Sites.push_back({Call, Receiver});
+    Sites.push_back({Call, Receiver, OptionalReadShape::Value, ""});
     return true;
   }
 
-  std::vector<std::pair<const clang::Expr *, const clang::Expr *>> Sites;
+  struct Site {
+    const clang::Expr *Read;
+    const clang::Expr *Base;
+    OptionalReadShape Shape;
+    std::string MemberName; // only set for Shape == Arrow.
+  };
+  std::vector<Site> Sites;
+
+private:
+  llvm::DenseSet<const clang::CXXOperatorCallExpr *> ClaimedArrowCalls;
 };
 
 } // namespace
@@ -381,11 +562,14 @@ void checkOptionalNarrowing(
   if (!Body)
     return;
 
+  clang::SourceManager &SM = Function->getASTContext().getSourceManager();
+
   OptionalReadCollector Collector;
   Collector.TraverseStmt(Function->getBody());
 
-  for (const auto &[Read, Base] : Collector.Sites) {
-    const clang::ValueDecl *Var = optionalVar(Base);
+  for (const auto &Site : Collector.Sites) {
+    const clang::Expr *Read = Site.Read;
+    const clang::ValueDecl *Var = optionalVar(Site.Base);
     if (!Var) {
       // A field of the current object accessed through `this` is
       // excluded at collection time (isRootedAtThis); any other shape
@@ -412,18 +596,61 @@ void checkOptionalNarrowing(
     if (State == OptionalState::NonEmpty)
       continue; // determined defined: no diagnostic owed on this row.
 
-    if (State == OptionalState::Empty) {
-      Report(Loc, "optional-empty-dereference: " + Var->getNameAsString() +
-                      " is provably empty at this read");
+    const std::string Name = Var->getNameAsString();
+
+    // A dereference sitting inside the THEN-branch of a dominating
+    // `if (!opt.has_value())`/`if (!opt)` guard is a decided fire
+    // under its own branch-scoped wording (A5.guard.eq's own "opt is
+    // nullopt on this arm") — independent of whatever straight-line
+    // State otherwise derived.
+    if (hasDominatingEmptyBranchGuard(Body, Read, Var)) {
+      Report(Loc, "uninitialized-read: " + Name +
+                      " is nullopt on this arm; dereferencing it is "
+                      "refused");
       continue;
     }
 
-    if (hasDominatingNonEmptyGuard(Body, Read, Var))
+    if (State == OptionalState::Empty) {
+      // A fully-known construction: the optional's straight-line-
+      // derived state is provably empty at this exact read — the same
+      // decided-fire posture as the branch-scoped case above, stated
+      // with the general "may be nullopt" wording since there is no
+      // guard branch to name.
+      Report(Loc, "uninitialized-read: " + Name +
+                      " may be nullopt; dereferencing it without a "
+                      "presence guard is refused");
+      continue;
+    }
+
+    if (hasDominatingNonEmptyGuard(Body, Read, Var, SM))
+      continue; // determined defined: no diagnostic owed on this row.
+    if (hasDominatingEmptyExitGuard(*Body, Read, Var, SM))
       continue; // determined defined: no diagnostic owed on this row.
 
-    Report(Loc, "undetermined: optional-state-not-derived (" +
-                    Var->getNameAsString() +
-                    " may be empty; no dominating guard excludes it)");
+    // No guard proves Var non-empty here: [optional.observe]'s own
+    // \hardexpects clause makes reading an unproven-empty optional
+    // refused outright, so this is itself the fully-known fact — a
+    // decided fire, not a deferred "undetermined" answer, worded per
+    // the read's own site shape (A5.xfer.chain's own arrow wording
+    // names the accessed member; A5.sink.assign's/A5.xfer.unwrap's own
+    // .value() wording names its own \throws clause).
+    switch (Site.Shape) {
+    case OptionalReadShape::Arrow:
+      Report(Loc, "null-dereference: " + Name + " may be nullopt; " + Name +
+                      "->" + Site.MemberName +
+                      " without a presence guard is refused");
+      break;
+    case OptionalReadShape::Value:
+      Report(Loc, "uninitialized-read: " + Name + " may be nullopt; " + Name +
+                      ".value() without a presence guard throws "
+                      "bad_optional_access");
+      break;
+    case OptionalReadShape::Star:
+      Report(Loc, "uninitialized-read: " + Name +
+                      " may be nullopt; dereferencing it without a "
+                      "presence guard is refused");
+      break;
+    }
   }
 }
 

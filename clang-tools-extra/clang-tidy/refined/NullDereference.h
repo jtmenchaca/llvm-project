@@ -27,16 +27,28 @@
 // determined defect through the same Report() path an undetermined
 // row uses, never a deferred answer.
 //
-// A dereference of an unknown-null-state pointer is undetermined
-// unless a dominating `if (p)` / `if (p != nullptr)` guard (mirroring
-// GuardedDivide.cpp's hasDominatingZeroGuard) excludes null on the
-// path to the use — the guarded case is determined-fitting, recorded
-// silently, no report, exactly GuardedDivide's satisfied-premise
-// shape. Constructs beyond this scope (aliasing through a second
-// pointer/reference, pointer-to-member, pointer arithmetic, a
-// std::unique_ptr/std::shared_ptr/std::weak_ptr receiver) are
-// undetermined, each naming its own construct rather than being
-// folded into the plain no-guard case.
+// A dereference of an unknown-null-state pointer is a decided fire
+// unless a dominating guard excludes null on the path to the use — a
+// bare `if (p)`/`if (p != nullptr)`, either as the whole condition or
+// as one conjunct of an `&&` chain (mirroring WindowNarrowing.h's own
+// `&&`-conjunct recursion), or an early exit `if (!p) return ...;`
+// (mirroring WindowNarrowing.h's guardedParamWindowAtUse early-return
+// reading) dominating the use. Unlike an integer window's "no window
+// admits the guard, so the answer is open" shape, C++ draws no
+// three-way line here: [expr.unary.op] names the behavior undefined
+// the moment nullness is not PROVEN excluded, so an unproven-safe
+// dereference is itself the fully-known fact this unit reports as a
+// decided fire, never a deferred answer — the same posture the
+// provably-null case already took, now extended to the unproven case
+// too. `if (p == nullptr) { ...use... }` is the mirror shape: the
+// THEN-branch's own condition proves p IS null there, a decided fire
+// with its own branch-scoped wording. Constructs beyond this scope
+// (aliasing through a second pointer/reference, pointer-to-member,
+// pointer arithmetic outside a literal in-bounds offset off a local
+// fixed-size-array parameter, a std::unique_ptr/std::shared_ptr/
+// std::weak_ptr receiver) are undetermined, each naming its own
+// construct rather than being folded into the plain guard-derivation
+// case.
 //
 // Three shapes are outside this unit's COLLECTION scope entirely — no
 // site is recorded and no diagnostic (fire, undetermined, or named
@@ -80,24 +92,32 @@ namespace clang::tidy::refined {
 /// unit recognizes, but ONLY when the dereference is not determined
 /// defined. Loc is the dereferencing expression's own getBeginLoc().
 /// Message is one of:
-///   - "null-dereference: <name> is provably null at this dereference"
-///     — a decided fire: the pointer's straight-line-derived state is
-///     provably-null at this use.
-///   - "undetermined: null-state-not-derived (<name> may be null; no
-///     dominating guard excludes it)" — an unknown-null-state pointer
-///     dereferenced with no dominating `if (p)`/`if (p != nullptr)`
-///     guard on the path to the use.
+///   - "null-dereference: <name> is nullptr in this branch;
+///     dereferencing it is undefined behavior" — a decided fire inside
+///     the THEN-branch of a dominating `if (<name> == nullptr)` (or
+///     `if (nullptr == <name>)`) guard.
+///   - "null-dereference: <name> may be nullptr; dereferencing it is
+///     undefined behavior" — a decided fire: the pointer's derived
+///     state is not proven non-null at this use (declaration-derived
+///     Unknown, or a provably-null state reached with no branch-scoped
+///     wording above applying) and no dominating null-excluding guard
+///     covers it. [expr.unary.op] names dereferencing anything not
+///     proven non-null undefined outright, so an unproven-safe
+///     dereference is itself the fully-known fact, not a deferred
+///     answer.
 ///   - "undetermined: null-state-through-<construct>-not-derived" —
 ///     a dereference shape outside this unit's no-aliasing,
 ///     raw-pointer-local scope (aliasing, pointer-to-member, pointer
 ///     arithmetic, a std::unique_ptr/std::shared_ptr/std::weak_ptr
 ///     receiver), naming the construct that blocked it.
 /// A provably-non-null pointer, or an unknown-null-state pointer
-/// dereferenced under a dominating null-excluding guard, is determined
-/// defined: no diagnostic on that dereference. A dereference rooted at
-/// `this` (the current object's own field), an overloaded
-/// operator*()/operator->() receiver that is not one of the three
-/// named smart-pointer templates (an iterator, e.g.), or a
+/// dereferenced under a dominating null-excluding guard (a bare `if
+/// (p)`/`if (p != nullptr)`, one conjunct of an enclosing `&&` chain,
+/// or an early exit `if (!p) return ...;` before the use), is
+/// determined defined: no diagnostic on that dereference. A
+/// dereference rooted at `this` (the current object's own field), an
+/// overloaded operator*()/operator->() receiver that is not one of the
+/// three named smart-pointer templates (an iterator, e.g.), or a
 /// std::shared_ptr local declared from a std::weak_ptr's `.lock()`
 /// call (WeakPointerLock.cpp's own construct), is not collected as a
 /// site at all: Report is never called for it, by this unit or any

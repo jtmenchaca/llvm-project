@@ -8,6 +8,7 @@
 
 #include "DeclaredJudgment.h"
 #include "CallResultWindow.h"
+#include "CompoundAssignmentWindow.h"
 #include "DeclaredRefinement.h"
 #include "KernelSeam.h"
 #include "StringSets.h"
@@ -20,8 +21,10 @@
 #include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/AST/Stmt.h"
 #include "clang/AST/Type.h"
+#include "clang/Basic/SourceManager.h"
 #include "llvm/Support/Casting.h"
 #include <algorithm>
+#include <functional>
 #include <optional>
 #include <string>
 #include <utility>
@@ -33,54 +36,11 @@ namespace {
 
 // ── shared window/wire helpers (declare.1's own machinery) ───────────────
 
-/// The [Lo, Hi] window a Validator's own NumericBound constraints
-/// (never SizeWindow — a length bound, not the field's own value
-/// window) declare, folding every Minimum/Maximum/ExclusiveMinimum/
-/// ExclusiveMaximum into one hull the same way
-/// DeclaredRefinement.cpp's declinesFloatWindowSeed already folds them
-/// for its own seeding path — restated here since that function is
-/// file-local to DeclaredRefinement.cpp and this unit needs the same
-/// fold on the judgment path. A ONE-SIDED declared set (declare.6's own
-/// `rfl::Minimum<0>`-only row, no Maximum) is a genuine, valid declared
-/// window, not a decline — the missing side widens to
-/// UnderlyingType's own representable extreme (signedIntegerWindow),
-/// the same "the type IS the seed" widening every other unit in this
-/// codebase already applies to a bare, unconstrained parameter.
-/// Returns std::nullopt only when Constraints carries no NumericBound
-/// at all, or UnderlyingType is not itself a fixed-width signed integer
-/// type signedIntegerWindow accepts (the caller already confirms
-/// isIntegerType() before calling this, but signedIntegerWindow's own
-/// width/signedness floor is still the authority here).
-std::optional<SignedWindow>
-declaredNumericWindow(clang::ASTContext &Context, clang::QualType UnderlyingType,
-                       const std::vector<DeclaredConstraint> &Constraints) {
-  std::optional<int64_t> Lo;
-  std::optional<int64_t> Hi;
-  bool Found = false;
-  for (const DeclaredConstraint &Constraint : Constraints) {
-    const NumericBound *Bound = std::get_if<NumericBound>(&Constraint);
-    if (!Bound)
-      continue;
-    Found = true;
-    int64_t Threshold = Bound->Open
-                             ? (Bound->BoundSide == NumericBound::Side::Lower
-                                    ? Bound->Threshold + 1
-                                    : Bound->Threshold - 1)
-                             : Bound->Threshold;
-    if (Bound->BoundSide == NumericBound::Side::Lower)
-      Lo = Lo ? std::max(*Lo, Threshold) : Threshold;
-    else
-      Hi = Hi ? std::min(*Hi, Threshold) : Threshold;
-  }
-  if (!Found)
-    return std::nullopt;
-  if (Lo && Hi)
-    return SignedWindow{*Lo, *Hi};
-  std::optional<SignedWindow> TypeWindow = signedIntegerWindow(Context, UnderlyingType);
-  if (!TypeWindow)
-    return std::nullopt;
-  return SignedWindow{Lo.value_or(TypeWindow->Lo), Hi.value_or(TypeWindow->Hi)};
-}
+// declaredNumericWindow (the [Lo, Hi] fold over a Validator's own
+// NumericBound constraints) moved to DeclaredRefinement.h/.cpp — shared
+// with CallResultWindow.cpp's declaredValidatorReturnWindow, which needs
+// the identical constraints-to-window fold for a call's own Validator-
+// stated return type.
 
 /// The [Lo, Hi] length window a Validator's own SizeWindow constraint
 /// declares (Size wraps exactly one NumericBound, DeclaredRefinement.h's
@@ -132,6 +92,75 @@ bool isLiteralExpr(const clang::Expr *Init) {
   return integerLiteralValue(Init).has_value();
 }
 
+/// One RecursiveASTVisitor answering whether Var is EVER the LHS of a
+/// plain (`=`) or compound (`+=`, ...) assignment, an increment/
+/// decrement operand, or has its address taken (`&Var`) anywhere inside
+/// Body — the identical set of shapes WindowNarrowing.h's own
+/// localVarWindowAtUse doc comment names as making its OWN assignment-
+/// list read untrustworthy ("Var's address is ever taken ... an aliased
+/// local's value may change through the alias between any two
+/// statements this walk reads as sequential"; a plain reassignment is
+/// likewise not this reader's construct — see below). Used only to gate
+/// judgeNumericSite's own second-pass transfer-ladder read of a local's
+/// OWN declaration initializer (`int y = 2 * x;`): that read is sound
+/// ONLY when the declaration initializer is the local's one and only
+/// value for its whole lifetime in Body, the same single-assignment
+/// floor localVarWindowAtUse itself draws for the literal/bare-parameter
+/// shapes it already reads — this walker states that same floor for the
+/// WIDER shapes (arithmetic, calls, ...) the second pass adds.
+class ReassignmentOrAddressTakenFinder
+    : public clang::RecursiveASTVisitor<ReassignmentOrAddressTakenFinder> {
+public:
+  explicit ReassignmentOrAddressTakenFinder(const clang::VarDecl &Var)
+      : Var(Var) {}
+
+  bool VisitBinaryOperator(clang::BinaryOperator *BO) {
+    if (!BO->isAssignmentOp())
+      return true;
+    if (names(BO->getLHS()))
+      Found = true;
+    return true;
+  }
+  bool VisitUnaryOperator(clang::UnaryOperator *UO) {
+    if (UO->getOpcode() == clang::UO_AddrOf && names(UO->getSubExpr())) {
+      Found = true;
+      return true;
+    }
+    if ((UO->getOpcode() == clang::UO_PreInc ||
+         UO->getOpcode() == clang::UO_PostInc ||
+         UO->getOpcode() == clang::UO_PreDec ||
+         UO->getOpcode() == clang::UO_PostDec) &&
+        names(UO->getSubExpr()))
+      Found = true;
+    return true;
+  }
+
+  bool Found = false;
+
+private:
+  bool names(const clang::Expr *E) const {
+    const auto *Ref =
+        clang::dyn_cast<clang::DeclRefExpr>(E->IgnoreParenImpCasts());
+    return Ref && Ref->getDecl() == &Var;
+  }
+
+  const clang::VarDecl &Var;
+};
+
+/// True when Var's own declaration initializer is provably its ONE AND
+/// ONLY value for its whole lifetime inside Body — no reassignment
+/// (plain or compound), no increment/decrement, and its address is
+/// never taken anywhere in Body. See
+/// ReassignmentOrAddressTakenFinder's own doc comment for why this
+/// exact shape gates judgeNumericSite's second-pass transfer-ladder
+/// read of Var's initializer.
+bool isSingleAssignmentLocal(const clang::VarDecl &Var,
+                             const clang::CompoundStmt &Body) {
+  ReassignmentOrAddressTakenFinder Finder(Var);
+  Finder.TraverseStmt(const_cast<clang::CompoundStmt *>(&Body));
+  return !Finder.Found;
+}
+
 /// One enclosing guard fact at a construction site: the condition
 /// expression and the SIDE the site sits on — true for a then-branch,
 /// false for an else-branch or for the statements after an early-exit
@@ -140,6 +169,47 @@ struct GuardFact {
   const clang::Expr *Cond;
   bool Truth;
 };
+
+/// True when Var is named (a plain DeclRefExpr naming it, anywhere in
+/// the condition's own expression tree) by ANY of Conditions' own
+/// Cond expressions — used to gate judgeNumericSite's second-pass
+/// transfer-ladder read of a local's OWN declaration initializer
+/// (D1.count's `int n = doubled(75);` with no further guard on n) OFF
+/// for a local a guard also TESTS (D4.count's `int n =
+/// declared_age_value(); if (n >= 0 && n <= 150) { ... }`):
+/// localVarWindowAtUse's own guard reading narrows Var's window only
+/// through an assignment INSIDE a dominating if's own branch ([its own
+/// implementation walks If->getThen()/getElse() for an assignment to
+/// Var, never narrows Var's own accumulated window by a guard that
+/// merely TESTS Var without assigning it]) — so a guard testing Var
+/// without reassigning it is invisible to that reader too, and reading
+/// the initializer's own UNNARROWED window as if it were the whole
+/// flowing image would silently drop that guard's own narrowing,
+/// turning a determined FIT (once guard-on-tested-local narrowing is
+/// added) into a false REFUTATION today. Declining outright here (this
+/// unit does not itself apply the guard) keeps this second pass sound:
+/// it fires only where no guard could have narrowed Var any further.
+bool localNamedInAnyCondition(const clang::VarDecl &Var,
+                              const std::vector<GuardFact> &Conditions) {
+  std::function<bool(const clang::Expr *)> Mentions =
+      [&](const clang::Expr *E) -> bool {
+    if (!E)
+      return false;
+    if (const auto *Ref =
+            clang::dyn_cast<clang::DeclRefExpr>(E->IgnoreParenImpCasts()))
+      if (Ref->getDecl() == &Var)
+        return true;
+    for (const clang::Stmt *Child : E->children())
+      if (const auto *ChildExpr = clang::dyn_cast_or_null<clang::Expr>(Child))
+        if (Mentions(ChildExpr))
+          return true;
+    return false;
+  };
+  for (const GuardFact &Fact : Conditions)
+    if (Mentions(Fact.Cond))
+      return true;
+  return false;
+}
 
 /// One enclosing switch-arm context at a construction site
 /// ([stmt.switch]: control jumps to the matched label, so inside a
@@ -345,6 +415,217 @@ armNarrowingApplicable(const clang::SwitchStmt *Switch) {
   return Applicable;
 }
 
+/// True when a DeclRefExpr E (already stripped of parens/implicit
+/// casts) names Target — the same identity test a pointer-identity
+/// guard's own two sides are each read against.
+bool declRefNames(const clang::Expr *E, const clang::ValueDecl *Target) {
+  const auto *Ref = clang::dyn_cast<clang::DeclRefExpr>(E);
+  return Ref && Ref->getDecl() == Target;
+}
+
+/// One leaf read of Cond as `Callee == <function>` or `<function> ==
+/// Callee` (either side order — equality is its own mirror): the
+/// resolved FunctionDecl (with a body in this TU) the OTHER side names,
+/// or nullptr for anything else (a non-equality leaf, a target with no
+/// in-TU body, an Other side that is not a plain function DeclRefExpr).
+const clang::FunctionDecl *
+identityLeaf(const clang::Expr *Cond, const clang::ValueDecl *Callee) {
+  const auto *Bin =
+      clang::dyn_cast<clang::BinaryOperator>(Cond->IgnoreParenImpCasts());
+  if (!Bin || Bin->getOpcode() != clang::BO_EQ)
+    return nullptr;
+  const clang::Expr *LHS = Bin->getLHS()->IgnoreParenImpCasts();
+  const clang::Expr *RHS = Bin->getRHS()->IgnoreParenImpCasts();
+  const clang::Expr *Other = nullptr;
+  if (declRefNames(LHS, Callee))
+    Other = RHS;
+  else if (declRefNames(RHS, Callee))
+    Other = LHS;
+  else
+    return nullptr;
+  const auto *FnRef = clang::dyn_cast<clang::DeclRefExpr>(Other);
+  if (!FnRef)
+    return nullptr;
+  const auto *Fn = clang::dyn_cast<clang::FunctionDecl>(FnRef->getDecl());
+  return (Fn && Fn->hasBody()) ? Fn : nullptr;
+}
+
+/// A CALLEE resolved through a pointer-IDENTITY guard: among
+/// EnclosingConditions, a TRUE fact whose own condition PROVES `Callee
+/// == <function>` (either side order — equality is its own mirror)
+/// proves the function-pointer-typed Callee (a ParmVarDecl or local
+/// VarDecl, read by reference identity) holds exactly that function's
+/// address for the rest of the guarded scope ([expr.eq]: pointer
+/// equality to a function's own address means "names that function"),
+/// so a call through Callee reads as a call to the named FunctionDecl —
+/// the same contract a direct call to it would carry. The identity
+/// leaf may sit anywhere in a top-level `&&` conjunction (`f == known
+/// && x >= 0 && x <= 150` — ActiveConditions pushes the WHOLE if-
+/// condition as one GuardFact, the same shape narrowWindowByCondition
+/// already descends for a bound leaf), so this recurses through BO_LAnd
+/// exactly that reader's own shape, trying identityLeaf at each
+/// conjunct. Anything else (an `||`, a `!=`, a guard proving the
+/// OPPOSITE identity, a target with no body) answers nullptr — this is
+/// a narrow identity read, not a general pointer-aliasing analysis.
+const clang::FunctionDecl *
+guardedFunctionIdentity(const clang::ValueDecl *Callee,
+                        const std::vector<GuardFact> &EnclosingConditions) {
+  std::function<const clang::FunctionDecl *(const clang::Expr *)> Search =
+      [&](const clang::Expr *Cond) -> const clang::FunctionDecl * {
+    const clang::Expr *Stripped = Cond->IgnoreParenImpCasts();
+    if (const auto *Bin = clang::dyn_cast<clang::BinaryOperator>(Stripped);
+        Bin && Bin->getOpcode() == clang::BO_LAnd) {
+      if (const clang::FunctionDecl *Left = Search(Bin->getLHS()))
+        return Left;
+      return Search(Bin->getRHS());
+    }
+    return identityLeaf(Stripped, Callee);
+  };
+  for (const GuardFact &Fact : EnclosingConditions) {
+    if (!Fact.Truth)
+      continue;
+    if (const clang::FunctionDecl *Found = Search(Fact.Cond))
+      return Found;
+  }
+  return nullptr;
+}
+
+/// Folds every straight-line CompoundAssignOperator (+=/-=/*=) or
+/// increment/decrement (++/--) on Param sitting before UseLoc, in
+/// statement order, into Window — the parameter-operand analogue of
+/// CompoundAssignmentWindow.cpp's own walkCompoundAssignments, seeded
+/// from the GUARD-narrowed window here instead of a literal declaration
+/// initializer (a parameter has no declaration initializer to seed
+/// from; its seed is whatever the dominating guards already narrowed it
+/// to). Walks Stmts' own
+/// statement list (Body's top level on the first call), and RECURSES
+/// into an enclosing `if`'s own THEN- or ELSE-branch when it textually
+/// contains UseLoc — the same "use sits inside this if's own branch"
+/// enclosure guardedParamWindowAtUse's THEN-branch reading already
+/// takes, so a compound assignment guarded by the SAME condition that
+/// dominates the construction site (this file's own EnclosingConditions
+/// shape) still composes, matching what guarded the site's own guard-
+/// narrowed seed window in the first place. Reuses
+/// CompoundAssignmentWindow.h's own foldCompoundStep for the arithmetic
+/// — the same fold, not a second reading of [expr.assign]'s table.
+/// Mirrors CompoundAssignmentWindow.cpp's own two carve-outs for any
+/// OTHER (non-enclosing) branch found along the way: a LOOP (for/while/
+/// do) containing a compound assignment on Param stops the fold
+/// SILENTLY (returns true, Window left as accumulated so far —
+/// LoopWalk's own construct, see CompoundAssignmentWindow.h's file
+/// comment), while a sibling IF containing one empties Window's own
+/// claim entirely by returning false (this reader has no Report channel
+/// of its own to name the decline through, so it declines the whole
+/// flowing-window read instead of silently keeping a stale pre-mutation
+/// window — the same "never approximate" floor this file's own header
+/// states). A compound assignment whose RHS is not an integer literal,
+/// or whose folded step does not fit inside Param's own declared type
+/// window (UB per [expr.assign]'s aliasing rule, SignedOverflow.cpp's
+/// own UB citation), likewise declines outright rather than continuing
+/// past it.
+bool foldParamCompoundAssignmentsUpTo(const clang::VarDecl &Param,
+                                      const clang::Stmt &Stmts,
+                                      clang::SourceLocation UseLoc,
+                                      clang::ASTContext &Context,
+                                      SignedWindow &Window) {
+  const auto *Compound = clang::dyn_cast<clang::CompoundStmt>(&Stmts);
+  if (!Compound)
+    return true; // a single-statement branch with no compound assignment
+                 // to fold reaches here only via the IfStmt arm below,
+                 // which already tested mentionsCompoundAssignmentOn.
+  clang::SourceManager &SM = Context.getSourceManager();
+  // A parameter type with no signed-integer window (a float, a
+  // pointer, a class type) gives this fold no declared window to
+  // bound its steps by: with no compound assignment touching the
+  // parameter there is nothing to fold and the window stands; with
+  // one, the fold cannot bound the step and the whole read declines
+  // rather than keeping a stale pre-mutation window.
+  std::optional<SignedWindow> DeclaredOpt =
+      signedIntegerWindow(Context, Param.getType());
+  if (!DeclaredOpt)
+    return !mentionsCompoundAssignmentOn(Param, Compound);
+  SignedWindow DeclaredWindow = *DeclaredOpt;
+  for (const clang::Stmt *S : Compound->body()) {
+    if (!SM.isBeforeInTranslationUnit(S->getBeginLoc(), UseLoc))
+      break;
+    if (const auto *CAO = clang::dyn_cast<clang::CompoundAssignOperator>(S)) {
+      const auto *Ref = clang::dyn_cast<clang::DeclRefExpr>(
+          CAO->getLHS()->IgnoreParenImpCasts());
+      if (!Ref || Ref->getDecl() != &Param)
+        continue;
+      std::optional<int64_t> Literal =
+          integerLiteralValue(CAO->getRHS()->IgnoreParenImpCasts());
+      if (!Literal)
+        return false;
+      std::optional<SignedWindow> Folded =
+          foldCompoundStep(CAO->getOpcode(), Window, *Literal);
+      if (!Folded)
+        continue; // not one of +=/-=/*= — not read by this unit
+      if (!(Folded->Lo >= DeclaredWindow.Lo && Folded->Hi <= DeclaredWindow.Hi))
+        return false;
+      Window = *Folded;
+      continue;
+    }
+    if (const auto *UO = clang::dyn_cast<clang::UnaryOperator>(S)) {
+      // `++Param`/`Param++`/`--Param`/`Param--` fold through the SAME
+      // arithmetic as `Param += 1`/`Param -= 1` ([expr.pre.incr],
+      // [expr.post.incr]: both read as exactly that compound
+      // assignment for a scalar operand) — CompoundAssignmentWindow.cpp
+      // reads `++`/`--` only as a DECLINE signal for a local's own
+      // walk (localVarWindowAtUse's own header comment), never composes
+      // it, so this fold is this reader's own addition, using the
+      // identical foldCompoundStep table with a literal step of 1.
+      clang::UnaryOperatorKind Op = UO->getOpcode();
+      if (Op == clang::UO_PreInc || Op == clang::UO_PostInc ||
+          Op == clang::UO_PreDec || Op == clang::UO_PostDec) {
+        const auto *Ref = clang::dyn_cast<clang::DeclRefExpr>(
+            UO->getSubExpr()->IgnoreParenImpCasts());
+        if (Ref && Ref->getDecl() == &Param) {
+          clang::BinaryOperatorKind Opcode =
+              (Op == clang::UO_PreInc || Op == clang::UO_PostInc)
+                  ? clang::BO_AddAssign
+                  : clang::BO_SubAssign;
+          std::optional<SignedWindow> Folded =
+              foldCompoundStep(Opcode, Window, 1);
+          if (!Folded ||
+              !(Folded->Lo >= DeclaredWindow.Lo && Folded->Hi <= DeclaredWindow.Hi))
+            return false;
+          Window = *Folded;
+        }
+      }
+      continue;
+    }
+    if (clang::isa<clang::ForStmt>(S) || clang::isa<clang::WhileStmt>(S) ||
+        clang::isa<clang::DoStmt>(S)) {
+      if (mentionsCompoundAssignmentOn(Param, S))
+        return true; // silent: LoopWalk's own construct
+      continue;
+    }
+    if (const auto *If = clang::dyn_cast<clang::IfStmt>(S)) {
+      clang::SourceRange UseRange(UseLoc, UseLoc);
+      if (If->getThen() &&
+          If->getThen()->getSourceRange().fullyContains(UseRange)) {
+        // UseLoc sits inside THIS if's own then-branch — the same
+        // enclosure EnclosingConditions already recorded this
+        // condition for, so a compound assignment inside it composes
+        // into the running window rather than being declined.
+        return foldParamCompoundAssignmentsUpTo(Param, *If->getThen(),
+                                                UseLoc, Context, Window);
+      }
+      if (If->getElse() &&
+          If->getElse()->getSourceRange().fullyContains(UseRange)) {
+        return foldParamCompoundAssignmentsUpTo(Param, *If->getElse(),
+                                                UseLoc, Context, Window);
+      }
+      if (mentionsCompoundAssignmentOn(Param, If))
+        return false; // declined: a sibling branch's own effect is not
+                       // this reader's construct to resolve
+      continue;
+    }
+  }
+  return true;
+}
+
 /// Reads Init (already stripped of parens/implicit casts) as either an
 /// integer LITERAL or a WINDOWED LOCAL — a ParmVarDecl
 /// signedIntegerWindow accepts, narrowed by narrowWindowByCondition
@@ -353,16 +634,23 @@ armNarrowingApplicable(const clang::SwitchStmt *Switch) {
 /// case arm meets the window with its labels' hull; the default arm
 /// trims listed labels off the window's edges — an interior exclusion
 /// is a hole one window cannot state and is left unnarrowed, the
-/// over-approximating sound side). Returns the resolved window either
-/// way (a literal's own window is the singleton [V, V]), or
-/// std::nullopt for a shape this unit does not read (a call result,
-/// another Validator-typed local, a compound expression) — including
-/// an arm whose narrowing empties the window outright (the arm is
-/// unreachable for this parameter; no window claim is owed there).
+/// over-approximating sound side), and by every straight-line
+/// CompoundAssignOperator on the same parameter that Body (when
+/// supplied) shows sitting before Init — the parameter-operand analogue
+/// of localVarWindowAtUse's own compound-assignment composition, using
+/// this file's own foldParamCompoundAssignmentsUpTo. Returns the
+/// resolved window either way (a literal's own window is the singleton
+/// [V, V]), or std::nullopt for a shape this unit does not read (a call
+/// result, another Validator-typed local, a compound expression) —
+/// including an arm whose narrowing empties the window outright (the
+/// arm is unreachable for this parameter; no window claim is owed
+/// there), or a compound assignment this file's own decline shape
+/// above refuses.
 std::optional<SignedWindow>
 flowingWindow(clang::ASTContext &Context, const clang::Expr *Init,
               const std::vector<GuardFact> &EnclosingConditions,
-              const std::vector<CaseArmContext> &EnclosingCaseArms) {
+              const std::vector<CaseArmContext> &EnclosingCaseArms,
+              const clang::CompoundStmt *Body = nullptr) {
   if (std::optional<int64_t> Literal = integerLiteralValue(Init))
     return SignedWindow{*Literal, *Literal};
 
@@ -391,6 +679,17 @@ flowingWindow(clang::ASTContext &Context, const clang::Expr *Init,
     else
       narrowWindowByConditionFalse(Fact.Cond, Param, *Window);
   }
+  // A straight-line compound assignment on Param between whatever the
+  // guards above narrowed it to and Init's own use composes into the
+  // SAME running window ([expr.assign]: `Param op= literal` is
+  // evaluated in order) — only Param's OWN declared type window bounds
+  // fitsInsideDeclaredWindow here (signedIntegerWindow succeeded above,
+  // or this function already returned), matching
+  // CompoundAssignmentWindow.cpp's own overflow floor.
+  if (Body && !foldParamCompoundAssignmentsUpTo(*Param, *Body,
+                                                Init->getBeginLoc(), Context,
+                                                *Window))
+    return std::nullopt;
   for (const CaseArmContext &Arm : EnclosingCaseArms) {
     if (!Arm.Valid || !Arm.SwitchCond)
       continue;
@@ -1256,12 +1555,33 @@ bool judgeNumericSite(clang::ASTContext &Context, KernelSeam *Seam,
     if (const auto *Var = clang::dyn_cast<clang::VarDecl>(Ref->getDecl()))
       if (Var->isLocalVarDecl() && !clang::isa<clang::ParmVarDecl>(Var))
         FlowingLocal = Var;
+  // computeTransferred is defined below, but operandWindow's own second-
+  // pass fallback (a local operand whose window neither
+  // localVarWindowAtUse nor flowingWindow resolves, chased one level
+  // deeper through that local's own declaration initializer) needs to
+  // call it — the two are mutually recursive (computeTransferred calls
+  // operandWindow for every operand its own arithmetic/call arms read;
+  // operandWindow, on this new fallback, calls back into
+  // computeTransferred for a local operand's own initializer), so
+  // computeTransferred is forward-declared here as a std::function
+  // operandWindow can capture by reference, then bound to its real
+  // lambda body below.
+  std::function<std::pair<std::optional<SignedWindow>, std::optional<std::string>>(
+      const clang::Expr *)>
+      computeTransferred;
   // One TRANSFER over a derivable operand window: `std::abs(x)` is the
   // magnitude window ([c.math.abs] — |x|, so a straddling window's
   // floor is 0 and its ceiling the larger magnitude), and unary `-x`
   // the mirrored window. The operand derives the same three ways the
   // site's own value would (a literal, a guarded parameter, a windowed
-  // local).
+  // local) — PLUS, when the operand is a local whose window neither of
+  // those readers resolves, the SAME second-pass retry
+  // judgeNumericSite's own top-level ladder takes: chase the local's
+  // OWN declaration initializer through computeTransferred, gated the
+  // identical isSingleAssignmentLocal way (B2.keep.trans's own two-hop
+  // chain, `int y = 2 * x; int z = y + 1;` — z's own operand read of y
+  // needs this same fallback ONE level deeper than judgeNumericSite's
+  // own top-level retry already reaches).
   auto operandWindow =
       [&](const clang::Expr *Operand) -> std::optional<SignedWindow> {
     Operand = Operand->IgnoreParenImpCasts();
@@ -1270,75 +1590,159 @@ bool judgeNumericSite(clang::ASTContext &Context, KernelSeam *Seam,
     if (const auto *Ref = clang::dyn_cast<clang::DeclRefExpr>(Operand))
       if (const auto *Var = clang::dyn_cast<clang::VarDecl>(Ref->getDecl()))
         if (Var->isLocalVarDecl() && !clang::isa<clang::ParmVarDecl>(Var) &&
-            Site.Body)
-          return localVarWindowAtUse(Context, *Site.Body, *Var,
-                                     Operand->getBeginLoc());
+            Site.Body) {
+          if (std::optional<SignedWindow> Direct = localVarWindowAtUse(
+                  Context, *Site.Body, *Var, Operand->getBeginLoc()))
+            return Direct;
+          if (Var->hasInit() && isSingleAssignmentLocal(*Var, *Site.Body) &&
+              !localNamedInAnyCondition(*Var, Site.EnclosingConditions) &&
+              computeTransferred)
+            return computeTransferred(Var->getInit()->IgnoreParenImpCasts())
+                .first;
+          return std::nullopt;
+        }
     return flowingWindow(Context, Operand, Site.EnclosingConditions,
-                         Site.EnclosingCaseArms);
+                         Site.EnclosingCaseArms, Site.Body);
   };
-  std::optional<SignedWindow> Transferred;
-  if (const auto *Call = clang::dyn_cast<clang::CallExpr>(
-          Site.Value->IgnoreParenImpCasts())) {
-    if (const clang::FunctionDecl *Callee = Call->getDirectCallee()) {
-      std::string CalleeName = Callee->getQualifiedNameAsString();
-      if ((CalleeName == "std::abs" || CalleeName == "abs" ||
-           CalleeName == "std::labs") &&
-          Call->getNumArgs() == 1) {
-        if (std::optional<SignedWindow> Operand =
-                operandWindow(Call->getArg(0))) {
-          int64_t HiMagnitude =
-              std::max(std::llabs(Operand->Lo), std::llabs(Operand->Hi));
-          int64_t LoMagnitude =
-              (Operand->Lo <= 0 && Operand->Hi >= 0)
-                  ? 0
-                  : std::min(std::llabs(Operand->Lo), std::llabs(Operand->Hi));
-          Transferred = SignedWindow{LoMagnitude, HiMagnitude};
-        }
-      }
-    }
+  // The whole arithmetic/call/ternary/deref TRANSFER ladder, parameterized
+  // on the ROOT expression it reads — Site.Value on the first pass, and
+  // (when that pass finds nothing AND the site's own value is a plain
+  // DeclRefExpr to a local `localVarWindowAtUse` could not window) that
+  // local's OWN declaration initializer on a second pass below. A local
+  // whose initializer is itself one of this ladder's own shapes
+  // (`int y = 2 * x; int z = y + 1;`, B2.keep.trans's own two-hop chain,
+  // or `int n = doubled(75);`, D1.count's own call-result local) is
+  // otherwise invisible to this judge: localVarWindowAtUse's own floor
+  // reads only a literal or a bare signed-integer parameter as an
+  // assignment's RHS (its own doc comment's "any assignment's RHS is
+  // neither an integer literal nor a bare signed-integer ParmVarDecl
+  // read" decline), so it never itself folds a `+`/`*`/call/ternary
+  // initializer — this second pass reuses the IDENTICAL transfer reader
+  // one level of indirection deeper, rather than inventing a second,
+  // narrower arithmetic fold for a local's own initializer.
+  computeTransferred =
+      [&](const clang::Expr *Root)
+      -> std::pair<std::optional<SignedWindow>, std::optional<std::string>> {
+    std::optional<SignedWindow> Transferred;
+    // Set only by the bodiless-callee arm below: the flowing window's
+    // OWN spelling for that one arm is the declared return TYPE NAME
+    // ("int32_t"), not a numeric interval — the checker has no return
+    // expression to read at all, so the type IS the whole flowing image.
+    std::optional<std::string> TransferredTypeName;
+    if (const auto *Call = clang::dyn_cast<clang::CallExpr>(
+            Root->IgnoreParenImpCasts())) {
+    // A call whose own TYPE reads as a declared rfl::Validator return
+    // (declaredValidatorReturnWindow, CallResultWindow.h — reads
+    // Call->getType() directly, so this works for a direct call OR a
+    // call through a function-pointer VALUE alike) is judged against
+    // the DECLARED set the return states, not any body/type-window
+    // reading below — a Validator-stated return is narrower and more
+    // informative than either callResultWindowOf's body summarization
+    // or bodilessDeclaredReturnWindow's raw-type window, so it is tried
+    // first and outranks both.
+    Transferred = declaredValidatorReturnWindow(Context, Call);
     if (!Transferred) {
-      // `std::max(a, b)` / `std::min(a, b)` over derivable operand
-      // windows ([alg.min.max]: the greater/lesser of the two values),
-      // and `std::clamp(v, lo, hi)` with literal bounds ([alg.clamp]:
-      // the value clamped into [lo, hi]).
-      const clang::FunctionDecl *Callee = Call->getDirectCallee();
-      std::string CalleeName =
-          Callee ? Callee->getQualifiedNameAsString() : "";
-      if ((CalleeName == "std::max" || CalleeName == "std::min") &&
-          Call->getNumArgs() == 2) {
-        std::optional<SignedWindow> A = operandWindow(Call->getArg(0));
-        std::optional<SignedWindow> B = operandWindow(Call->getArg(1));
-        if (A && B) {
-          if (CalleeName == "std::max")
-            Transferred = SignedWindow{std::max(A->Lo, B->Lo),
-                                       std::max(A->Hi, B->Hi)};
-          else
-            Transferred = SignedWindow{std::min(A->Lo, B->Lo),
-                                       std::min(A->Hi, B->Hi)};
-        }
-      } else if (CalleeName == "std::clamp" && Call->getNumArgs() == 3) {
-        std::optional<int64_t> Lo =
-            integerLiteralValue(Call->getArg(1)->IgnoreParenImpCasts());
-        std::optional<int64_t> Hi =
-            integerLiteralValue(Call->getArg(2)->IgnoreParenImpCasts());
-        if (Lo && Hi && *Lo <= *Hi) {
-          SignedWindow Clamped{*Lo, *Hi};
-          if (std::optional<SignedWindow> V =
+      if (const clang::FunctionDecl *Callee = Call->getDirectCallee()) {
+        std::string CalleeName = Callee->getQualifiedNameAsString();
+        if ((CalleeName == "std::abs" || CalleeName == "abs" ||
+             CalleeName == "std::labs") &&
+            Call->getNumArgs() == 1) {
+          if (std::optional<SignedWindow> Operand =
                   operandWindow(Call->getArg(0))) {
-            Clamped.Lo = std::clamp(V->Lo, *Lo, *Hi);
-            Clamped.Hi = std::clamp(V->Hi, *Lo, *Hi);
+            int64_t HiMagnitude =
+                std::max(std::llabs(Operand->Lo), std::llabs(Operand->Hi));
+            int64_t LoMagnitude =
+                (Operand->Lo <= 0 && Operand->Hi >= 0)
+                    ? 0
+                    : std::min(std::llabs(Operand->Lo), std::llabs(Operand->Hi));
+            Transferred = SignedWindow{LoMagnitude, HiMagnitude};
           }
-          Transferred = Clamped;
         }
       }
-    }
-    if (!Transferred)
-      // an in-TU single-return callee summarized over this call site's
-      // argument windows — CallResultWindow.h's own derivation half
-      Transferred = callResultWindowOf(Context, Call, Site.Body);
+      if (!Transferred) {
+        // `std::max(a, b)` / `std::min(a, b)` over derivable operand
+        // windows ([alg.min.max]: the greater/lesser of the two values),
+        // and `std::clamp(v, lo, hi)` with literal bounds ([alg.clamp]:
+        // the value clamped into [lo, hi]).
+        const clang::FunctionDecl *Callee = Call->getDirectCallee();
+        std::string CalleeName =
+            Callee ? Callee->getQualifiedNameAsString() : "";
+        if ((CalleeName == "std::max" || CalleeName == "std::min") &&
+            Call->getNumArgs() == 2) {
+          std::optional<SignedWindow> A = operandWindow(Call->getArg(0));
+          std::optional<SignedWindow> B = operandWindow(Call->getArg(1));
+          if (A && B) {
+            if (CalleeName == "std::max")
+              Transferred = SignedWindow{std::max(A->Lo, B->Lo),
+                                         std::max(A->Hi, B->Hi)};
+            else
+              Transferred = SignedWindow{std::min(A->Lo, B->Lo),
+                                         std::min(A->Hi, B->Hi)};
+          }
+        } else if (CalleeName == "std::clamp" && Call->getNumArgs() == 3) {
+          std::optional<int64_t> Lo =
+              integerLiteralValue(Call->getArg(1)->IgnoreParenImpCasts());
+          std::optional<int64_t> Hi =
+              integerLiteralValue(Call->getArg(2)->IgnoreParenImpCasts());
+          if (Lo && Hi && *Lo <= *Hi) {
+            SignedWindow Clamped{*Lo, *Hi};
+            if (std::optional<SignedWindow> V =
+                    operandWindow(Call->getArg(0))) {
+              Clamped.Lo = std::clamp(V->Lo, *Lo, *Hi);
+              Clamped.Hi = std::clamp(V->Hi, *Lo, *Hi);
+            }
+            Transferred = Clamped;
+          }
+        }
+      }
+      if (!Transferred)
+        // an in-TU single-return callee summarized over this call site's
+        // argument windows — CallResultWindow.h's own derivation half
+        Transferred = callResultWindowOf(Context, Call, Site.Body);
+      if (!Transferred) {
+        // A call through a function-POINTER value (Call->getDirectCallee()
+        // is null — the callee expression is a DeclRefExpr to a
+        // ParmVarDecl/VarDecl of function-pointer type, not to a
+        // FunctionDecl) guarded by a pointer-IDENTITY equality
+        // (`if (f == known) { ... f(x) ... }`) resolves to `known`
+        // exactly the way a direct call to it would: guardedFunctionIdentity
+        // finds the guard, and the call is handed to
+        // callResultWindowThroughCallee with the resolved FunctionDecl —
+        // the SAME single-return-body summarization callResultWindowOf
+        // runs for a direct call, but with THIS unit's own guard-narrowed
+        // operandWindow as the argument reader (not callResultWindowOf's
+        // own plain declared-type reading, which would read x's full
+        // int32_t range instead of the guard's own [0, 150]).
+        const clang::Expr *CalleeExpr =
+            Call->getCallee()->IgnoreParenImpCasts();
+        if (const auto *CalleeRef =
+                clang::dyn_cast<clang::DeclRefExpr>(CalleeExpr)) {
+          if (const clang::FunctionDecl *Identified = guardedFunctionIdentity(
+                  CalleeRef->getDecl(), Site.EnclosingConditions)) {
+            Transferred = callResultWindowThroughCallee(
+                Context, Identified, Call, operandWindow);
+          }
+        }
+      }
+      if (!Transferred) {
+        // A callee with NO body anywhere in the TU (a fact-crossed
+        // declaration, an external-library prototype, ...): the declared
+        // RETURN TYPE is the whole flowing image, read at its full
+        // representable window — CallResultWindow.h's own
+        // bodilessDeclaredReturnWindow, shared with ExternalModule.cpp's
+        // unmodeled-external-call rung so both units read the same
+        // declared-return-window construct instead of two divergent
+        // readers of the same shape.
+        if (std::optional<BodilessReturnWindow> Bodiless =
+                bodilessDeclaredReturnWindow(Context, Call)) {
+          Transferred = Bodiless->Window;
+          TransferredTypeName = Bodiless->TypeName;
+        }
+      }
+    } // !declaredValidatorReturnWindow(Context, Call)
   }
   if (const auto *Ternary = clang::dyn_cast<clang::ConditionalOperator>(
-          Site.Value->IgnoreParenImpCasts())) {
+          Root->IgnoreParenImpCasts())) {
     // `c ? a : b` is the union of its arm windows ([expr.cond]); the
     // window carrier answers the union as its hull. Each arm derives
     // the same three ways the site's own value would.
@@ -1349,7 +1753,7 @@ bool judgeNumericSite(clang::ASTContext &Context, KernelSeam *Seam,
                                  std::max(Then->Hi, Else->Hi)};
   }
   if (const auto *Member = clang::dyn_cast<clang::CXXMemberCallExpr>(
-          Site.Value->IgnoreParenImpCasts())) {
+          Root->IgnoreParenImpCasts())) {
     const clang::CXXMethodDecl *Method = Member->getMethodDecl();
     if (Method && Method->getNameAsString() == "value_or" &&
         Member->getNumArgs() == 1) {
@@ -1377,16 +1781,16 @@ bool judgeNumericSite(clang::ASTContext &Context, KernelSeam *Seam,
     }
   }
   if (const auto *Neg =
-          clang::dyn_cast<clang::UnaryOperator>(Site.Value->IgnoreParens())) {
+          clang::dyn_cast<clang::UnaryOperator>(Root->IgnoreParens())) {
     if (Neg->getOpcode() == clang::UO_Minus &&
-        !integerLiteralValue(Site.Value)) {
+        !integerLiteralValue(Root)) {
       if (std::optional<SignedWindow> Operand =
               operandWindow(Neg->getSubExpr()))
         Transferred = SignedWindow{-Operand->Hi, -Operand->Lo};
     }
   }
   if (const auto *Bin = clang::dyn_cast<clang::BinaryOperator>(
-          Site.Value->IgnoreParenImpCasts())) {
+          Root->IgnoreParenImpCasts())) {
     // [a, b] + [c, d] = [a+c, b+d]; [a, b] − [c, d] = [a−d, b−c]
     // ([expr.add]) — each operand derives the same three ways the
     // site's own value would. An int64 overflow in the bound fold
@@ -1491,6 +1895,31 @@ bool judgeNumericSite(clang::ASTContext &Context, KernelSeam *Seam,
           Transferred = SignedWindow{Lo, Hi};
         }
       }
+    } else if (Bin->getOpcode() == clang::BO_Shr) {
+      // `x >> k` over a nonnegative window and a literal shift count
+      // in [0, 31] is monotone in x ([expr.shift]: a nonnegative
+      // signed left operand shifts right by dividing by 2^k, dropping
+      // bits, so the window's own endpoints shift to the result's
+      // endpoints).
+      std::optional<SignedWindow> Left = operandWindow(Bin->getLHS());
+      std::optional<int64_t> Shift =
+          integerLiteralValue(Bin->getRHS()->IgnoreParenImpCasts());
+      if (Left && Left->Lo >= 0 && Shift && *Shift >= 0 && *Shift <= 31) {
+        Transferred = SignedWindow{Left->Lo >> *Shift, Left->Hi >> *Shift};
+      }
+    } else if (Bin->getOpcode() == clang::BO_Shl) {
+      // `x << k` over a nonnegative window and a literal shift count
+      // in [0, 31] is monotone in x ([expr.shift]: multiplying by
+      // 2^k), but only when the shifted high end still fits an
+      // int32_t — a shift that would overflow refuses the transfer
+      // rather than wrapping.
+      std::optional<SignedWindow> Left = operandWindow(Bin->getLHS());
+      std::optional<int64_t> Shift =
+          integerLiteralValue(Bin->getRHS()->IgnoreParenImpCasts());
+      if (Left && Left->Lo >= 0 && Shift && *Shift >= 0 && *Shift <= 31 &&
+          Left->Hi <= (std::numeric_limits<int32_t>::max() >> *Shift)) {
+        Transferred = SignedWindow{Left->Lo << *Shift, Left->Hi << *Shift};
+      }
     }
   }
   if (!Transferred) {
@@ -1498,7 +1927,7 @@ bool judgeNumericSite(clang::ASTContext &Context, KernelSeam *Seam,
     // provably in bounds: the element is one of the initializer's own
     // members ([expr.sub]) — the window carrier answers the members'
     // hull; the exact oneOf set is the kernel vocabulary's, later.
-    const clang::Expr *Bare = Site.Value->IgnoreParenImpCasts();
+    const clang::Expr *Bare = Root->IgnoreParenImpCasts();
     const clang::Expr *SeqBase = nullptr;
     const clang::Expr *SeqIndex = nullptr;
     if (const auto *Sub = clang::dyn_cast<clang::ArraySubscriptExpr>(Bare)) {
@@ -1528,6 +1957,13 @@ bool judgeNumericSite(clang::ASTContext &Context, KernelSeam *Seam,
       }
     }
   }
+    return {Transferred, TransferredTypeName};
+  };
+
+  auto FirstPass = computeTransferred(Site.Value);
+  std::optional<SignedWindow> Transferred = FirstPass.first;
+  std::optional<std::string> TransferredTypeName = FirstPass.second;
+
   if (!isLiteralExpr(Site.Value) && !signedParam(Site.Value) &&
       !(FlowingLocal && Site.Body) && !Transferred) {
     Report(Loc, "undetermined: declared-refinement-judgment-not-attempted (" +
@@ -1560,7 +1996,22 @@ bool judgeNumericSite(clang::ASTContext &Context, KernelSeam *Seam,
     // assignments (localVarWindowAtUse's own dominating-guard
     // discipline) — the conversion-image arm of assignedValueWindow is
     // what lets `int n = std::stoi(...)` carry the conversion's own
-    // full-int image here.
+    // full-int image here. TRIED FIRST, ahead of computeTransferred's
+    // own second-pass retry below: assignedValueWindow already carries
+    // its OWN dedicated readings for exactly the shapes computeTransferred
+    // would otherwise reclaim more crudely — std::stoi's own numeric-
+    // only image (no TypeName tag, unlike computeTransferred's bodiless-
+    // callee arm, A1.seed.boundary/A1.seed.conversion's own marker-
+    // verified '[-2147483648, 2147483647]' spelling, not the bodiless
+    // arm's 'int' TypeName spelling), and a ternary's own arm-by-arm
+    // read PUSHING the ternary's own condition as an extra guard fact
+    // for the then-arm (A1.xfer.cond's own marker-verified '[6,
+    // 2147483647]' — x's guarded declared-type window, not the
+    // declared Wide window computeTransferred's ternary arm would hull
+    // to instead). A local whose initializer neither of these
+    // localVarWindowAtUse/loopCounterWindowAt readers can resolve THEN
+    // falls to computeTransferred's own second pass below — never the
+    // other way around.
     Flowing = localVarWindowAtUse(Context, *Site.Body, *FlowingLocal,
                                   Site.Value->getBeginLoc());
     if (!Flowing) {
@@ -1574,9 +2025,39 @@ bool judgeNumericSite(clang::ASTContext &Context, KernelSeam *Seam,
                                     Site.EnclosingConditions,
                                     Site.EnclosingCaseArms);
     }
+    if (!Flowing && FlowingLocal->hasInit() &&
+        isSingleAssignmentLocal(*FlowingLocal, *Site.Body) &&
+        !localNamedInAnyCondition(*FlowingLocal, Site.EnclosingConditions)) {
+      // The TRUE last resort, tried only once BOTH
+      // localVarWindowAtUse's own dedicated readings (std::stoi's
+      // numeric-only image, a ternary's guard-pushed arm-by-arm read,
+      // ...) and loopCounterWindowAt's induction-variable read have
+      // already declined: retry computeTransferred's own arithmetic/
+      // call/ternary ladder ONE level of indirection deeper, rooted at
+      // the local's OWN declaration initializer (`int y = 2 * x; int z
+      // = y + 1;`, B2.keep.trans's own two-hop chain; `int n =
+      // doubled(75);`, D1.count's own call-result local) instead of the
+      // bare DeclRefExpr the first pass already declined on. Gated on
+      // isSingleAssignmentLocal (sound only when the declaration
+      // initializer is Var's one and only value for its whole lifetime
+      // — the same single-assignment floor localVarWindowAtUse itself
+      // draws) and on localNamedInAnyCondition being false (a guard
+      // that TESTS FlowingLocal without reassigning it — D4.count's
+      // `int n = declared_age_value(); if (n >= 0 && n <= 150) { ...
+      // }` — narrows nothing this reader applies, since
+      // localVarWindowAtUse's own guard reading narrows only through an
+      // assignment inside a dominating if's branch; reading the
+      // initializer's own unnarrowed window here would silently drop
+      // that guard's own narrowing).
+      auto SecondPass =
+          computeTransferred(FlowingLocal->getInit()->IgnoreParenImpCasts());
+      Flowing = SecondPass.first;
+      if (Flowing)
+        TransferredTypeName = SecondPass.second;
+    }
   } else {
     Flowing = flowingWindow(Context, Site.Value, Site.EnclosingConditions,
-                            Site.EnclosingCaseArms);
+                            Site.EnclosingCaseArms, Site.Body);
   }
   if (!Flowing) {
     Report(Loc, "undetermined: declared-refinement-judgment-not-attempted (" +
@@ -1608,8 +2089,15 @@ bool judgeNumericSite(clang::ASTContext &Context, KernelSeam *Seam,
     return true;
   }
   if (Answer->find(R"("subset":true)") == std::string::npos) {
+    // The bodiless-declared-return arm's flowing window carries no
+    // narrower shape than the return TYPE itself — the value side
+    // spells the type name ("int32_t"), not the numeric interval every
+    // other arm's windowSpelling would state, since the type IS the
+    // whole flowing image the checker actually read.
+    std::string FlowingSpelling =
+        TransferredTypeName ? *TransferredTypeName : windowSpelling(*Flowing);
     Report(Loc, "declared-refinement-containment-refuted: a value of type '" +
-                    windowSpelling(*Flowing) + "' is not assignable to type '" +
+                    FlowingSpelling + "' is not assignable to type '" +
                     Site.TargetName + "' (" + windowSpelling(*DeclaredWindow) +
                     ") — the flowing set admits values outside the declared "
                     "set");
@@ -1717,13 +2205,28 @@ bool judgeSizeSite(const ConstructionSite &Site,
   return true; // Inside the window: determined fit, no diagnostic owed.
 }
 
+/// The decimal digit count `std::to_string` writes for a nonnegative
+/// int32_t value ([string.conversions]: the decimal spelling has no
+/// leading zero, so 0 itself is the one-character string "0" and every
+/// other value's digit count is however many decimal digits it takes,
+/// with no padding). Val must be >= 0.
+int digitCount(int64_t Val) {
+  int Digits = 1;
+  while (Val >= 10) {
+    Val /= 10;
+    ++Digits;
+  }
+  return Digits;
+}
+
 /// declare.4/declare.8: judges Site against a PatternConstraint (an
 /// rfl::Pattern-declared field). declare.8's ISO-datetime grammar rows
 /// reach this SAME judge — an rfl::Pattern whose regex text happens to
 /// spell the ISO datetime source is read and compiled exactly like any
 /// other Pattern, since the regex text is read off the AST rather than
 /// matched by name. Returns true when applied.
-bool judgePatternSite(KernelSeam *Seam, const ConstructionSite &Site,
+bool judgePatternSite(clang::ASTContext &Context, KernelSeam *Seam,
+                       const ConstructionSite &Site,
                        const std::function<void(clang::SourceLocation, llvm::StringRef)> &Report) {
   const PatternConstraint *Pattern = nullptr;
   for (const DeclaredConstraint &Constraint : Site.Declared.Constraints) {
@@ -1738,6 +2241,85 @@ bool judgePatternSite(KernelSeam *Seam, const ConstructionSite &Site,
 
   const clang::StringLiteral *Flowing = literalStringArgument(Site.Value);
   if (!Flowing) {
+    // Not a straight-line literal — try the one other shape this judge
+    // reads: a local std::string variable whose initializer is
+    // `std::to_string(arg)`, arg a windowed value with a derivable
+    // nonnegative window. std::to_string's decimal spelling has no
+    // leading zero and no sign for a nonnegative argument
+    // ([string.conversions]), so the digit COUNT of the window's own
+    // endpoints bounds the grammar the flowing string can spell: every
+    // value in [lo, hi] writes as a string of between digitCount(lo)
+    // and digitCount(hi) decimal digits. This is an over-approximation
+    // (not every digit-count-bounded string is actually hit), so it is
+    // sound to test for containment but never used to prove a match.
+    const clang::Expr *Peeled = peelConvertingConstruction(Site.Value);
+    const clang::VarDecl *StringVar = nullptr;
+    if (const auto *Ref = clang::dyn_cast<clang::DeclRefExpr>(Peeled))
+      StringVar = clang::dyn_cast<clang::VarDecl>(Ref->getDecl());
+    const clang::Expr *ToStringArg = nullptr;
+    if (StringVar && StringVar->isLocalVarDecl() && StringVar->hasInit()) {
+      const clang::Expr *Init =
+          peelConvertingConstruction(StringVar->getInit());
+      if (const auto *Call = clang::dyn_cast<clang::CallExpr>(Init)) {
+        const clang::FunctionDecl *Callee = Call->getDirectCallee();
+        if (Callee && Callee->getQualifiedNameAsString() == "std::to_string" &&
+            Call->getNumArgs() == 1)
+          ToStringArg = Call->getArg(0);
+      }
+    }
+    std::optional<SignedWindow> ArgWindow;
+    if (ToStringArg) {
+      const clang::Expr *Arg = ToStringArg->IgnoreParenImpCasts();
+      if (std::optional<int64_t> Literal = integerLiteralValue(Arg)) {
+        ArgWindow = SignedWindow{*Literal, *Literal};
+      } else if (const auto *ArgRef =
+                     clang::dyn_cast<clang::DeclRefExpr>(Arg)) {
+        if (const auto *ArgVar =
+                clang::dyn_cast<clang::VarDecl>(ArgRef->getDecl())) {
+          if (ArgVar->isLocalVarDecl() &&
+              !clang::isa<clang::ParmVarDecl>(ArgVar) && Site.Body)
+            ArgWindow = localVarWindowAtUse(Context, *Site.Body, *ArgVar,
+                                            Arg->getBeginLoc());
+          else
+            ArgWindow = flowingWindow(Context, Arg, Site.EnclosingConditions,
+                                      Site.EnclosingCaseArms, Site.Body);
+        }
+      }
+    }
+    if (ArgWindow && ArgWindow->Lo >= 0) {
+      std::string LoDigits = std::to_string(digitCount(ArgWindow->Lo));
+      std::string HiDigits = std::to_string(digitCount(ArgWindow->Hi));
+      std::string DigitGrammarText =
+          "^[0-9]{" + LoDigits + "," + HiDigits + "}$";
+      StringGrammarResult DigitGrammar = compileStringGrammar(DigitGrammarText);
+      if (DigitGrammar.Ok) {
+        std::string DeclaredPatternText = Pattern->RegexText;
+        if (DeclaredPatternText.empty() || DeclaredPatternText.front() != '^')
+          DeclaredPatternText = "^" + DeclaredPatternText;
+        if (DeclaredPatternText.empty() || DeclaredPatternText.back() != '$' ||
+            (DeclaredPatternText.size() >= 2 &&
+             DeclaredPatternText[DeclaredPatternText.size() - 2] == '\\'))
+          DeclaredPatternText += "$";
+        StringGrammarResult DeclaredGrammar =
+            compileStringGrammar(DeclaredPatternText);
+        if (DeclaredGrammar.Ok && Seam && Seam->IsLive()) {
+          std::optional<std::string> Answer = Seam->Ask2(
+              "kernel_seq_subset", DigitGrammar.Wire, DeclaredGrammar.Wire);
+          if (Answer) {
+            if (Answer->find(R"("subset":true)") != std::string::npos)
+              return true; // determined fit, silent.
+            Report(Loc,
+                   "declared-refinement-containment-refuted: a value of "
+                   "type 'string' (decimal digit grammar) is not "
+                   "assignable to type '" +
+                       Site.TargetName + "' (/" + DeclaredPatternText +
+                       "/) — the flowing set admits values outside the "
+                       "declared set");
+            return true;
+          }
+        }
+      }
+    }
     Report(Loc, "undetermined: declared-refinement-judgment-not-attempted (" +
                     Site.TargetName +
                     "'s flowing value is not a straight-line string "
@@ -1841,7 +2423,7 @@ void checkDeclaredJudgments(
       continue;
     if (judgeSizeSite(Site, Report))
       continue;
-    if (judgePatternSite(Seam, Site, Report))
+    if (judgePatternSite(Context, Seam, Site, Report))
       continue;
 
     // No judge above recognized this site's own declared constraint

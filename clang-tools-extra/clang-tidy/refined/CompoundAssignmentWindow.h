@@ -58,15 +58,45 @@
 #ifndef LLVM_CLANG_TOOLS_EXTRA_REFINED_COMPOUNDASSIGNMENTWINDOW_H
 #define LLVM_CLANG_TOOLS_EXTRA_REFINED_COMPOUNDASSIGNMENTWINDOW_H
 
+#include "WindowNarrowing.h"
+#include "clang/AST/OperationKinds.h"
 #include "clang/Basic/SourceLocation.h"
 #include "llvm/ADT/StringRef.h"
+#include <cstdint>
 #include <functional>
+#include <optional>
 
 namespace clang {
 class FunctionDecl;
+class Stmt;
+class VarDecl;
 } // namespace clang
 
 namespace clang::tidy::refined {
+
+/// The folded window one step of `Var op= Literal` admits, for
+/// +=/-=/*= (BO_AddAssign/BO_SubAssign/BO_MulAssign — [expr.assign]'s
+/// compound-assignment table). Shared with DeclaredJudgment.cpp's own
+/// flowingWindow, which folds a straight-line compound assignment on a
+/// PARAMETER between its dominating guard and a construction site
+/// through this SAME arithmetic — one fold, read by both the local-seed
+/// walk below and the parameter-guard walk there, rather than two
+/// divergent reimplementations of [expr.assign]'s table. std::nullopt
+/// for any other opcode (bitwise, shift, %=, /=) — not read by either
+/// caller.
+std::optional<SignedWindow> foldCompoundStep(clang::BinaryOperatorKind Opcode,
+                                              const SignedWindow &Current,
+                                              int64_t Literal);
+
+/// True when S (an if/loop body, or any other statement) contains a
+/// CompoundAssignOperator whose LHS names Var anywhere inside it — the
+/// same "does this branch mutate Var at all" test both this unit's own
+/// if/loop carve-outs use and DeclaredJudgment.cpp's own parameter-
+/// compound-assignment fold uses for the identical carve-outs, so a
+/// stray if/loop over OTHER variables never stops either caller's own
+/// walk.
+bool mentionsCompoundAssignmentOn(const clang::VarDecl &Var,
+                                  const clang::Stmt *S);
 
 /// Report(Loc, Message) is called once per straight-line
 /// CompoundAssignOperator (+=/-=/*=) on a fixed-width signed integer

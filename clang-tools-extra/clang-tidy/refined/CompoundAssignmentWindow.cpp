@@ -21,15 +21,12 @@
 
 namespace clang::tidy::refined {
 
-namespace {
-
-/// The folded window one step of `Var op= Literal` admits, for the
-/// three opcodes this unit reads. `+=`/`-=` mirror
-/// SignedOverflow.cpp's derivedSumWindow (a single literal is a
-/// singleton window [Literal,Literal], so LoA+LoB/HiA+HiB collapses to
-/// Lo+Literal/Hi+Literal); `*=` needs the general four-corner interval
-/// product since a negative Literal or a Current window straddling
-/// zero can flip which corner is the new min/max.
+// foldCompoundStep (the +=/-=/*= single-literal-step fold) moved to this
+// header's own declaration — CompoundAssignmentWindow.h — so
+// DeclaredJudgment.cpp's flowingWindow can fold a parameter's own
+// straight-line compound assignment through the SAME arithmetic this
+// unit already runs for a local, rather than a second implementation of
+// [expr.assign]'s table.
 std::optional<SignedWindow> foldCompoundStep(clang::BinaryOperatorKind Opcode,
                                               const SignedWindow &Current,
                                               int64_t Literal) {
@@ -53,19 +50,11 @@ std::optional<SignedWindow> foldCompoundStep(clang::BinaryOperatorKind Opcode,
   }
 }
 
-/// True when Derived fits entirely inside the local's own declared type
-/// window — the same fits/doesn't-fit shape SignedOverflow.cpp's
-/// fitsInsideResultWindow reads, renamed locally to avoid an
-/// unnecessary cross-TU symbol.
-bool fitsInsideDeclaredWindow(const SignedWindow &Derived,
-                              const SignedWindow &Declared) {
-  return Derived.Lo >= Declared.Lo && Derived.Hi <= Declared.Hi;
-}
-
-/// True when S (an if/loop body) contains a CompoundAssignOperator
-/// whose LHS names Var — used by both the loop branch (silent, no
-/// Report) and the if branch (named decline) below, so a stray
-/// if/loop over OTHER locals never stops this unit's own fold.
+// mentionsCompoundAssignmentOn (the "does S mutate Var anywhere inside
+// it" test both this unit's own if/loop carve-outs use) moved to this
+// header's own declaration — CompoundAssignmentWindow.h — so
+// DeclaredJudgment.cpp's flowingWindow can share the identical test for
+// its own parameter-compound-assignment fold's if/loop carve-outs.
 bool mentionsCompoundAssignmentOn(const clang::VarDecl &Var,
                                   const clang::Stmt *S) {
   class NestedMutationFinder
@@ -85,6 +74,17 @@ bool mentionsCompoundAssignmentOn(const clang::VarDecl &Var,
   NestedMutationFinder Finder(Var);
   Finder.TraverseStmt(const_cast<clang::Stmt *>(S));
   return Finder.Found;
+}
+
+namespace {
+
+/// True when Derived fits entirely inside the local's own declared type
+/// window — the same fits/doesn't-fit shape SignedOverflow.cpp's
+/// fitsInsideResultWindow reads, renamed locally to avoid an
+/// unnecessary cross-TU symbol.
+bool fitsInsideDeclaredWindow(const SignedWindow &Derived,
+                              const SignedWindow &Declared) {
+  return Derived.Lo >= Declared.Lo && Derived.Hi <= Declared.Hi;
 }
 
 /// Walks Body's own top-level statement list for one local Var: reads

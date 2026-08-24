@@ -8,6 +8,7 @@
 
 #include "CallResultWindow.h"
 #include "Arithmetic.h"
+#include "DeclaredRefinement.h"
 #include "RefinedWindows.h"
 #include "WindowNarrowing.h"
 #include "clang/AST/ASTContext.h"
@@ -19,6 +20,7 @@
 #include "clang/AST/Type.h"
 #include "clang/Basic/SourceManager.h"
 #include "llvm/Support/Casting.h"
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <unordered_map>
@@ -41,6 +43,82 @@ const clang::Expr *singleReturnExprOf(const clang::Stmt *Body) {
   if (!Return || !Return->getRetValue())
     return nullptr;
   return Return->getRetValue();
+}
+
+/// Every ReturnStmt in Callee's own body, collected in source order —
+/// the MULTI-return summarization floor (singleReturnExprOf's own
+/// sibling, for a callee whose body is a guarded if with more than one
+/// top-level return, e.g. `if (x >= 0 && x <= 150) { return x; } return
+/// 0;`). Does not descend into a nested FunctionDecl/LambdaExpr's own
+/// body — a callee's own returns only.
+class ReturnCollector : public clang::RecursiveASTVisitor<ReturnCollector> {
+public:
+  bool VisitReturnStmt(clang::ReturnStmt *Return) {
+    Returns.push_back(Return);
+    return true;
+  }
+  bool TraverseLambdaExpr(clang::LambdaExpr *) { return true; }
+  std::vector<clang::ReturnStmt *> Returns;
+};
+
+/// The MULTI-return summarization floor callResultWindowThroughCallee
+/// falls to once singleReturnExprOf declines: Callee's own return
+/// WINDOW as the HULL of every one of its own ReturnStmts' own windows,
+/// each read under THAT return's own dominating guard
+/// (guardedParamWindowAtUse, WindowNarrowing.h — the same top-level
+/// THEN-branch-enclosure/early-return-guard reading
+/// callResultWindowOf's own single-return path has no need of, since a
+/// single unconditional return carries no guard to apply). A returned
+/// expression is read exactly two ways: a bare ParmVarDecl of Callee's
+/// own (guardedParamWindowAtUse at THAT return statement's own
+/// location), or an integer literal (its own singleton window) — ANY
+/// other returned shape (a nested call, a compound expression, a
+/// non-integer type) declines the WHOLE callee, never a partial hull
+/// over only the readable returns. This reads Callee's OWN body-derived
+/// contract, independent of the call-site's own argument window (there
+/// is no single expression tree left to substitute a call-site argument
+/// into once more than one return exists) — the same argument-
+/// independent posture bodilessDeclaredReturnWindow/
+/// declaredValidatorReturnWindow already take for their own callee-only
+/// reads. std::nullopt when Callee has no ReturnStmt at all, any return
+/// carries no expression (a bare `return;`, only valid for void — this
+/// reader is never reached for a void return since the caller already
+/// gates on a fixed-width signed integer return type), or any return's
+/// expression is not one of the two readable shapes.
+std::optional<SignedWindow>
+multiReturnWindowOf(clang::ASTContext &Context,
+                    const clang::FunctionDecl *Callee) {
+  const auto *Body = clang::dyn_cast<clang::CompoundStmt>(Callee->getBody());
+  if (!Body)
+    return std::nullopt;
+  ReturnCollector Collector;
+  Collector.TraverseStmt(const_cast<clang::CompoundStmt *>(Body));
+  if (Collector.Returns.empty())
+    return std::nullopt;
+
+  std::optional<SignedWindow> Hull;
+  for (const clang::ReturnStmt *Return : Collector.Returns) {
+    const clang::Expr *Value = Return->getRetValue();
+    if (!Value)
+      return std::nullopt;
+    const clang::Expr *Stripped = Value->IgnoreParenImpCasts();
+    std::optional<SignedWindow> ReturnWindow;
+    if (std::optional<int64_t> Literal = integerLiteralValue(Stripped)) {
+      ReturnWindow = SignedWindow{*Literal, *Literal};
+    } else if (const auto *Ref =
+                   clang::dyn_cast<clang::DeclRefExpr>(Stripped)) {
+      if (const auto *Param =
+              clang::dyn_cast<clang::ParmVarDecl>(Ref->getDecl()))
+        ReturnWindow = guardedParamWindowAtUse(*Param, *Body,
+                                               Return->getBeginLoc());
+    }
+    if (!ReturnWindow)
+      return std::nullopt;
+    Hull = Hull ? SignedWindow{std::min(Hull->Lo, ReturnWindow->Lo),
+                               std::max(Hull->Hi, ReturnWindow->Hi)}
+                : ReturnWindow;
+  }
+  return Hull;
 }
 
 /// Substitutes Args (keyed by ParmVarDecl) into Expr's own small
@@ -215,6 +293,22 @@ void checkCallResultWindows(
 
     const clang::Expr *ReturnExpr = singleReturnExprOf(Found.Callee->getBody());
     if (!ReturnExpr) {
+      // The single-return floor declined (a guarded if with more than
+      // one top-level return, e.g. clamp_to_age's `if (x < 0) return 0;
+      // if (x > 150) return 150; return x;`) — the SAME multi-return
+      // hull callResultWindowThroughCallee already falls to for its own
+      // caller (DeclaredJudgment.cpp's guarded-function-pointer path)
+      // is tried here too, argument-independent (multiReturnWindowOf
+      // reads the callee's OWN body-derived contract, not this call
+      // site's arguments) — a callee whose every return resolves this
+      // way owes no diagnostic at all, the same determined-and-silent
+      // shape the single-return path below already takes.
+      if (std::optional<SignedWindow> Hull =
+              multiReturnWindowOf(Context, Found.Callee)) {
+        recordRefinedWindow(Found.Call->getSourceRange(), *Hull,
+                            Found.Callee->getReturnType().getAsString());
+        continue;
+      }
       Report(Loc, "undetermined: call-callee-body-not-single-return (the "
                   "callee's body is not exactly one top-level return "
                   "statement)");
@@ -293,15 +387,25 @@ void checkCallResultWindows(
   }
 }
 
-std::optional<SignedWindow>
-callResultWindowOf(clang::ASTContext &Context, const clang::CallExpr *Call,
-                   const clang::CompoundStmt *CallerBody) {
-  const clang::FunctionDecl *Callee = Call->getDirectCallee();
+std::optional<SignedWindow> callResultWindowThroughCallee(
+    clang::ASTContext &Context, const clang::FunctionDecl *Callee,
+    const clang::CallExpr *Call,
+    const std::function<std::optional<SignedWindow>(const clang::Expr *)>
+        &ArgumentWindow) {
   if (!Callee || !Callee->hasBody())
     return std::nullopt;
   const clang::Expr *ReturnExpr = singleReturnExprOf(Callee->getBody());
-  if (!ReturnExpr)
-    return std::nullopt;
+  if (!ReturnExpr) {
+    // A callee whose body is not the single-return shape above (a
+    // guarded if with more than one top-level return, e.g. `if (x >=
+    // 0 && x <= 150) { return x; } return 0;`) still owes a window —
+    // Callee's OWN hull over every one of its own returns
+    // (multiReturnWindowOf), read under each return's own dominating
+    // guard and independent of THIS call's own argument (there is no
+    // single expression left to substitute a call-site argument into
+    // once more than one return exists).
+    return multiReturnWindowOf(Context, Callee);
+  }
   std::unordered_map<const clang::ParmVarDecl *, SignedWindow> Args;
   for (unsigned I = 0;
        I < Callee->getNumParams() && I < Call->getNumArgs(); ++I) {
@@ -311,22 +415,100 @@ callResultWindowOf(clang::ASTContext &Context, const clang::CallExpr *Call,
     const clang::Expr *Arg = Call->getArg(I)->IgnoreParenImpCasts();
     if (const auto *DefaultArg = clang::dyn_cast<clang::CXXDefaultArgExpr>(Arg))
       Arg = DefaultArg->getExpr()->IgnoreParenImpCasts();
-    std::optional<SignedWindow> ArgWindow;
-    if (std::optional<int64_t> Literal = integerLiteralValue(Arg)) {
-      ArgWindow = SignedWindow{*Literal, *Literal};
-    } else if (const clang::ParmVarDecl *CallerParam = signedParam(Arg)) {
-      ArgWindow = signedIntegerWindow(Context, CallerParam->getType());
-    } else if (const auto *Ref = clang::dyn_cast<clang::DeclRefExpr>(Arg)) {
-      if (const auto *Var = clang::dyn_cast<clang::VarDecl>(Ref->getDecl()))
-        if (Var->isLocalVarDecl() && CallerBody)
-          ArgWindow = localVarWindowAtUse(Context, *CallerBody, *Var,
-                                          Call->getBeginLoc());
-    }
+    std::optional<SignedWindow> ArgWindow = ArgumentWindow(Arg);
     if (!ArgWindow)
       return std::nullopt;
     Args.emplace(Param, *ArgWindow);
   }
   return substitute(ReturnExpr, Args);
+}
+
+std::optional<SignedWindow>
+callResultWindowOf(clang::ASTContext &Context, const clang::CallExpr *Call,
+                   const clang::CompoundStmt *CallerBody) {
+  // This unit's own plain argument reader: a literal, a signed
+  // ParmVarDecl read at its full DECLARED-TYPE window (no enclosing
+  // guard applied — a caller that has its own guard-narrowed reading,
+  // e.g. DeclaredJudgment.cpp's operandWindow, calls
+  // callResultWindowThroughCallee directly with THAT reader instead),
+  // or a local VarDecl localVarWindowAtUse can read.
+  auto PlainArgumentWindow =
+      [&](const clang::Expr *Arg) -> std::optional<SignedWindow> {
+    if (std::optional<int64_t> Literal = integerLiteralValue(Arg))
+      return SignedWindow{*Literal, *Literal};
+    if (const clang::ParmVarDecl *CallerParam = signedParam(Arg))
+      return signedIntegerWindow(Context, CallerParam->getType());
+    if (const auto *Ref = clang::dyn_cast<clang::DeclRefExpr>(Arg)) {
+      if (const auto *Var = clang::dyn_cast<clang::VarDecl>(Ref->getDecl()))
+        if (Var->isLocalVarDecl() && CallerBody)
+          return localVarWindowAtUse(Context, *CallerBody, *Var,
+                                     Call->getBeginLoc());
+    }
+    return std::nullopt;
+  };
+  return callResultWindowThroughCallee(Context, Call->getDirectCallee(), Call,
+                                       PlainArgumentWindow);
+}
+
+namespace {
+
+/// True when no declaration in Callee's own redeclaration chain carries
+/// a body — the same whole-chain test ExternalModule.cpp's own
+/// noRedeclarationHasABody applies (a function merely forward-declared
+/// so far in THIS translation unit, but defined later in the same TU,
+/// is not bodiless; only walking every redecl answers that correctly).
+bool noBodyAnywhereInTU(const clang::FunctionDecl *Callee) {
+  for (const clang::FunctionDecl *Redecl : Callee->redecls()) {
+    if (Redecl->hasBody())
+      return false;
+  }
+  return true;
+}
+
+} // namespace
+
+std::optional<BodilessReturnWindow>
+bodilessDeclaredReturnWindow(clang::ASTContext &Context,
+                             const clang::CallExpr *Call) {
+  const clang::FunctionDecl *Callee = Call->getDirectCallee();
+  if (!Callee || !noBodyAnywhereInTU(Callee))
+    return std::nullopt;
+
+  clang::QualType ReturnType = Callee->getReturnType();
+  // A return type carrying its OWN rfl::Validator wrapper is a
+  // narrower declared set than "the type's full range" — that is a
+  // different (refined) construction site, left to DeclaredJudgment's
+  // own Validator-reading judges rather than widened past here.
+  if (readDeclaredValidator(Context, ReturnType, Call->getSourceRange()))
+    return std::nullopt;
+
+  std::optional<SignedWindow> Window = signedIntegerWindow(Context, ReturnType);
+  if (!Window)
+    return std::nullopt;
+
+  return BodilessReturnWindow{*Window, ReturnType.getAsString()};
+}
+
+std::optional<SignedWindow>
+declaredValidatorReturnWindow(clang::ASTContext &Context,
+                              const clang::CallExpr *Call) {
+  // [expr.call]: a call expression's own type IS its callee's return
+  // type — read directly off Call, no callee resolution needed, so
+  // this reads identically whether Call is a direct call to a
+  // FunctionDecl or an indirect call through a function-pointer VALUE
+  // (`fp(x)` where fp is a ParmVarDecl/VarDecl of function-pointer
+  // type has type Age exactly the way `Age f(int32_t)` called directly
+  // would).
+  clang::QualType ReturnType = Call->getType();
+  std::optional<DeclaredRefinement> Declared =
+      readDeclaredValidator(Context, ReturnType, Call->getSourceRange());
+  if (!Declared)
+    return std::nullopt;
+  if (Declared->UnderlyingType.isNull() ||
+      !Declared->UnderlyingType->isIntegerType())
+    return std::nullopt;
+  return declaredNumericWindow(Context, Declared->UnderlyingType,
+                               Declared->Constraints);
 }
 
 } // namespace clang::tidy::refined

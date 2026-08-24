@@ -21,6 +21,7 @@
 #include "clang/AST/TypeBase.h"
 #include "llvm/ADT/APSInt.h"
 #include "llvm/Support/Casting.h"
+#include <algorithm>
 #include <optional>
 #include <string>
 #include <vector>
@@ -762,6 +763,37 @@ std::optional<DeclaredRefinement> readDeclaredValidator(clang::ASTContext &Conte
                                                           clang::QualType QT,
                                                           clang::SourceRange Range) {
   return readValidator(Context, QT, Range);
+}
+
+std::optional<SignedWindow>
+declaredNumericWindow(clang::ASTContext &Context, clang::QualType UnderlyingType,
+                       const std::vector<DeclaredConstraint> &Constraints) {
+  std::optional<int64_t> Lo;
+  std::optional<int64_t> Hi;
+  bool Found = false;
+  for (const DeclaredConstraint &Constraint : Constraints) {
+    const NumericBound *Bound = std::get_if<NumericBound>(&Constraint);
+    if (!Bound)
+      continue;
+    Found = true;
+    int64_t Threshold = Bound->Open
+                             ? (Bound->BoundSide == NumericBound::Side::Lower
+                                    ? Bound->Threshold + 1
+                                    : Bound->Threshold - 1)
+                             : Bound->Threshold;
+    if (Bound->BoundSide == NumericBound::Side::Lower)
+      Lo = Lo ? std::max(*Lo, Threshold) : Threshold;
+    else
+      Hi = Hi ? std::min(*Hi, Threshold) : Threshold;
+  }
+  if (!Found)
+    return std::nullopt;
+  if (Lo && Hi)
+    return SignedWindow{*Lo, *Hi};
+  std::optional<SignedWindow> TypeWindow = signedIntegerWindow(Context, UnderlyingType);
+  if (!TypeWindow)
+    return std::nullopt;
+  return SignedWindow{Lo.value_or(TypeWindow->Lo), Hi.value_or(TypeWindow->Hi)};
 }
 
 void checkDeclaredRefinements(

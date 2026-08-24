@@ -45,6 +45,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "ExternalModule.h"
+#include "CallResultWindow.h"
 #include "DeclNames.h"
 #include "KernelSeam.h"
 #include "WindowNarrowing.h"
@@ -477,6 +478,19 @@ void checkExternalCalls(
     // same opaque tier the TS adapter keeps for its unreadNumber.
     if (simpleName(Callee) == "unread_number" ||
         simpleName(Callee) == "unread_string")
+      continue;
+    // A bodiless callee whose declared return type still yields a
+    // usable window (CallResultWindow.h's own bodilessDeclaredReturnWindow
+    // — a fixed-width signed integer carrying no rfl::Validator wrapper)
+    // is modeled at DECLARED grade: the type's full representable range
+    // is the call's own result window, judged by whichever construction
+    // site consumes it (DeclaredJudgment.cpp's own Transferred ladder
+    // reads the identical construct). This rung's own "no model at all"
+    // sentence is never owed for a call this checker CAN still seed a
+    // window for — only a return type this reader has no window for at
+    // all (void, a class type, a pointer, ...) keeps the plain named
+    // decline below.
+    if (bodilessDeclaredReturnWindow(Context, Call))
       continue;
     std::string Library = libraryNameOf(Callee);
     std::optional<ParsedManifest> Manifest =

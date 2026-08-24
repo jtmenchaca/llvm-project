@@ -53,6 +53,7 @@
 #ifndef LLVM_CLANG_TOOLS_EXTRA_REFINED_DECLAREDREFINEMENT_H
 #define LLVM_CLANG_TOOLS_EXTRA_REFINED_DECLAREDREFINEMENT_H
 
+#include "WindowNarrowing.h"
 #include "clang/AST/TypeBase.h"
 #include "clang/Basic/SourceLocation.h"
 #include "llvm/ADT/StringRef.h"
@@ -270,6 +271,28 @@ void checkDeclaredRefinements(
 std::optional<DeclaredRefinement> readDeclaredValidator(clang::ASTContext &Context,
                                                           clang::QualType QT,
                                                           clang::SourceRange Range);
+
+/// The [Lo, Hi] window a Validator's own NumericBound constraints
+/// (never SizeWindow — a length bound, not the value's own window)
+/// declare, folding every Minimum/Maximum/ExclusiveMinimum/
+/// ExclusiveMaximum into one hull. A ONE-SIDED declared set
+/// (`rfl::Minimum<0>`-only, no Maximum) is a genuine, valid declared
+/// window, not a decline — the missing side widens to UnderlyingType's
+/// own representable extreme (signedIntegerWindow), the same "the type
+/// IS the seed" widening every other unit in this codebase already
+/// applies to a bare, unconstrained parameter. Returns std::nullopt
+/// only when Constraints carries no NumericBound at all, or
+/// UnderlyingType is not itself a fixed-width signed integer type
+/// signedIntegerWindow accepts. Shared by DeclaredJudgment.cpp's own
+/// construction-site ladder (a Validator-typed flowing parameter/local,
+/// or a construction site's own declared target) and
+/// CallResultWindow.cpp's declaredValidatorReturnWindow (a call whose
+/// own type reads as a Validator return) — the identical "constraints
+/// to window" fold, exposed here once rather than duplicated per
+/// caller.
+std::optional<SignedWindow>
+declaredNumericWindow(clang::ASTContext &Context, clang::QualType UnderlyingType,
+                       const std::vector<DeclaredConstraint> &Constraints);
 
 } // namespace clang::tidy::refined
 

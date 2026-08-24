@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "FloatPremise.h"
+#include "MathSuite.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/Expr.h"
@@ -18,6 +19,7 @@
 #include "clang/Basic/SourceManager.h"
 #include "clang/Basic/TargetInfo.h"
 #include "llvm/ADT/APFloat.h"
+#include "llvm/ADT/APInt.h"
 #include "llvm/Support/Casting.h"
 #include <algorithm>
 #include <cmath>
@@ -97,6 +99,27 @@ bool isFloatZeroLiteral(const clang::Expr *E) {
 /// reads any other nested paren/cast wrapping, though no fixture row
 /// spells that; it terminates at the first non-unary-sign,
 /// non-paren/cast node, same as the base case above.
+///
+/// An IntegerLiteral is read here too — `x >= 0 && x <= 1` (bare `0`
+/// and `1`, not `0.0`/`1.0`) is how the membership corpus's own bound
+/// spelling states a double guard's endpoints throughout A2/A14
+/// (measured: every A14.guard/A14.sink/A14.xfer/A2.xfer row's guard
+/// comparison and every recognized-name math-call argument's own
+/// numeric-literal seed uses a bare integer token — `0`, `1`, `4`,
+/// `8`, `100`, `3`, `5`, `10`, `150`, `710` — that reaches this
+/// function as an IntegerLiteral wrapped in the implicit
+/// integer-to-floating ImplicitCastExpr the comparison's usual
+/// arithmetic conversion inserts; this function's own
+/// IgnoreParenImpCasts call, above, already strips that cast on the
+/// way in, leaving the bare IntegerLiteral node a FloatingLiteral-only
+/// dyn_cast rejects outright). APInt::roundToDouble(isSigned) is exact for every value
+/// this corpus spells (each fits well inside a double's 53-bit
+/// mantissa; roundToDouble only loses precision past 2^53, which none
+/// of these bounds approach) — isSigned is read off the literal's own
+/// type (IntTy is signed, UnsignedIntTy/UnsignedLongTy etc. are not)
+/// rather than assumed, so an unsigned literal's value is read as
+/// unsigned even though C++ has no unsigned-integer-literal token
+/// spelling without a `u` suffix.
 std::optional<double> floatLiteralValue(const clang::Expr *E) {
   E = E->IgnoreParenImpCasts();
   if (const auto *UO = clang::dyn_cast<clang::UnaryOperator>(E)) {
@@ -106,6 +129,10 @@ std::optional<double> floatLiteralValue(const clang::Expr *E) {
     }
     if (UO->getOpcode() == clang::UO_Plus)
       return floatLiteralValue(UO->getSubExpr());
+  }
+  if (const auto *IL = clang::dyn_cast<clang::IntegerLiteral>(E)) {
+    bool IsSigned = IL->getType()->isSignedIntegerType();
+    return IL->getValue().roundToDouble(IsSigned);
   }
   const auto *FL = clang::dyn_cast<clang::FloatingLiteral>(E);
   if (!FL)
@@ -133,13 +160,29 @@ std::optional<FloatWindow> floatLiteralWindow(const clang::Expr *E) {
 /// The window one plain-assignment RHS (or a declaration's own
 /// initializer) contributes to a LOCAL double/float VarDecl's window —
 /// the float-sort restatement of WindowNarrowing.cpp's own
-/// assignedValueWindow, reading only a float literal RHS (a bare
-/// ParmVarDecl RHS is declined here the same way the caller declines a
+/// assignedValueWindow, reading a float literal RHS directly, OR a
+/// recognized <cmath> call result via MathSuite.h's noSeamMathCallWindow
+/// (D2.propagate.cpp's spec_then_spec_inside: `double s1 =
+/// std::sqrt(16.0); double s2 = std::sqrt(s1);` — s1's own window must
+/// be readable this way before s2's sqrt argument can be). EnclosingConditions
+/// is empty for every caller today: this reader only ever sees a
+/// straight-line initializer or top-level `=` assignment (its own
+/// class-level doc comment states "no if-branch join"), so a call RHS
+/// here is never inside an `if`'s THEN-branch — a bare ParmVarDecl RHS
+/// is declined either way, the same way the caller declines a
 /// bare-parameter operand directly: its window is the full,
 /// NaN/infinity-admitting binary64 domain, not a finite bound this
-/// straight-line derivation can fold in as an endpoint).
-std::optional<FloatWindow> assignedFloatValueWindow(const clang::Expr *RHS) {
-  return floatLiteralWindow(RHS);
+/// straight-line derivation can fold in as an endpoint.
+std::optional<FloatWindow>
+assignedFloatValueWindow(clang::ASTContext &Context,
+                          const clang::CompoundStmt &Body,
+                          const clang::Expr *RHS) {
+  if (std::optional<FloatWindow> Literal = floatLiteralWindow(RHS))
+    return Literal;
+  if (const auto *Call = clang::dyn_cast<clang::CallExpr>(
+          RHS->IgnoreParenImpCasts()))
+    return noSeamMathCallWindow(Context, Body, Call, /*EnclosingConditions=*/{});
+  return std::nullopt;
 }
 
 /// Derives a LOCAL double/float VarDecl's FloatWindow at a use site by
@@ -157,9 +200,12 @@ std::optional<FloatWindow> assignedFloatValueWindow(const clang::Expr *RHS) {
 ///     value may change through the alias between statements this walk
 ///     reads as sequential).
 ///   - Any assignment's RHS (or the declaration's own initializer) is
-///     not a float literal — a call result, another variable, a
-///     compound expression, or a bare parameter read are none of them
-///     a finite bound this reads.
+///     not a float literal and not a recognized no-seam <cmath> call
+///     (assignedFloatValueWindow's own noSeamMathCallWindow read) —
+///     another variable, a compound expression, a bare parameter read,
+///     or a call MathSuite.h does not answer without a KernelSeam
+///     (exp/log/trig/cbrt/hypot) are none of them a finite bound this
+///     reads.
 ///   - A compound assignment (`b += 1.0`) or increment/decrement.
 ///   - An assignment sits inside any if/for/while/do — this reads
 ///     straight-line code only, no branch join.
@@ -199,8 +245,8 @@ localFloatVarWindowAtUse(clang::ASTContext &Context,
     return SM.isBeforeInTranslationUnit(Loc, UseLoc);
   };
 
-  std::optional<FloatWindow> Current =
-      assignedFloatValueWindow(Var.getInit()->IgnoreParenImpCasts());
+  std::optional<FloatWindow> Current = assignedFloatValueWindow(
+      Context, Body, Var.getInit()->IgnoreParenImpCasts());
   if (!Current)
     return std::nullopt;
 
@@ -216,7 +262,7 @@ localFloatVarWindowAtUse(clang::ASTContext &Context,
             BO->getLHS()->IgnoreParenImpCasts());
         if (Ref && Ref->getDecl() == &Var) {
           std::optional<FloatWindow> Assigned =
-              assignedFloatValueWindow(BO->getRHS());
+              assignedFloatValueWindow(Context, Body, BO->getRHS());
           if (!Assigned)
             return std::nullopt;
           Current = Assigned;

@@ -46,11 +46,18 @@
 #ifndef LLVM_CLANG_TOOLS_EXTRA_REFINED_MATHSUITE_H
 #define LLVM_CLANG_TOOLS_EXTRA_REFINED_MATHSUITE_H
 
+#include "FloatPremise.h"
 #include "clang/Basic/SourceLocation.h"
 #include "llvm/ADT/StringRef.h"
 #include <functional>
+#include <optional>
+#include <vector>
 
 namespace clang {
+class ASTContext;
+class CallExpr;
+class CompoundStmt;
+class Expr;
 class FunctionDecl;
 } // namespace clang
 
@@ -129,6 +136,32 @@ void checkMathSuite(
     const clang::FunctionDecl *Function, KernelSeam *Seam,
     const std::function<void(clang::SourceLocation, llvm::StringRef)>
         &Report);
+
+/// The window a recognized <cmath> call's result carries, read WITHOUT
+/// any diagnostic and WITHOUT any kernel ask — the composition
+/// FloatPremise.cpp's localFloatVarWindowAtUse needs to fold a local
+/// double's straight-line initializer through when that initializer is
+/// itself a math-suite call result (D2.propagate.cpp's spec_then_spec_
+/// inside: `double s1 = std::sqrt(16.0); double s2 = std::sqrt(s1);` —
+/// s1's own window must be readable before s2's sqrt argument can be).
+/// Scoped to exactly the two shapes checkMathSuite itself answers with
+/// NO kernel ask: std::sqrt over a provably-nonnegative operand window
+/// (IEC 60559 correct-rounding, once is_iec559 is confirmed for
+/// Context), and the math.3 local-arithmetic family (min/max/abs/
+/// floor/ceil/round/trunc). Declines (std::nullopt) for every other
+/// recognized name (the kernel-transfer family: cbrt/exp/log/log2/
+/// log10/sin/cos/tan/hypot) and for sqrt over a window that is negative
+/// or straddles zero — those need either a KernelSeam this read path
+/// does not carry, or a domain-split this unit does not build; naming
+/// them here as a decline is honest rather than silently wrong. Call
+/// itself may name any free function; one this unit does not
+/// recognize at all (isRecognizedMathName's own table) also declines,
+/// the same way an unrecognized name declines in checkMathSuite.
+std::optional<FloatWindow>
+noSeamMathCallWindow(clang::ASTContext &Context, const clang::CompoundStmt &Body,
+                      const clang::CallExpr *Call,
+                      const std::vector<const clang::Expr *>
+                          &EnclosingConditions);
 
 } // namespace clang::tidy::refined
 

@@ -87,6 +87,7 @@
 #include "llvm/ADT/StringRef.h"
 #include <functional>
 #include <optional>
+#include <string>
 
 namespace clang {
 class ASTContext;
@@ -117,11 +118,21 @@ namespace clang::tidy::refined {
 /// VarDecl localVarWindowAtUse derives) — the call's own derived
 /// result window is recorded via recordRefinedWindow at the CallExpr's
 /// own source range, the same determined-fact, no-diagnostic-on-
-/// success shape every other unit in this directory takes. Message
-/// names the blocking construct:
+/// success shape every other unit in this directory takes. A callee
+/// whose body fails the single-return floor (a guarded if with more
+/// than one top-level return, e.g. a clamp: `if (x < 0) return 0; if
+/// (x > 150) return 150; return x;`) still owes no diagnostic when the
+/// SAME multi-return hull callResultWindowThroughCallee already falls
+/// to for its own caller (multiReturnWindowOf: each return's own
+/// window under its own dominating guard, joined) resolves — tried
+/// here too, argument-independently, since there is no single
+/// expression tree left to substitute this call site's arguments into
+/// once more than one return exists.
+/// Message names the blocking construct:
 ///   "call-callee-body-not-single-return" — the callee's body is not
 ///   exactly one top-level `return <expr>;` (zero returns, more than
-///   one, or a body with other top-level statements).
+///   one with at least one return's own expression or dominating guard
+///   unreadable, or a body with other top-level statements).
 ///   "call-callee-parameter-not-integer-window" — a callee parameter
 ///   is not a fixed-width signed integer type.
 ///   "call-argument-window-not-derived" — an argument at the call
@@ -147,6 +158,90 @@ void checkCallResultWindows(
 std::optional<SignedWindow>
 callResultWindowOf(clang::ASTContext &Context, const clang::CallExpr *Call,
                    const clang::CompoundStmt *CallerBody);
+
+/// The SAME single-return-callee summarization as callResultWindowOf,
+/// generalized to an EXPLICITLY RESOLVED Callee (Call's own
+/// getDirectCallee() is null for a call through a function-POINTER
+/// value — `f(x)` where f is a ParmVarDecl/VarDecl of function-pointer
+/// type — so this overload takes the callee a caller has already
+/// resolved some OTHER way, e.g. DeclaredJudgment.cpp's own pointer-
+/// identity-guard reading of `if (f == known) { ... f(x) ... }`) and
+/// ArgumentWindow, a per-argument window reader the CALLER supplies —
+/// letting DeclaredJudgment.cpp thread its own guard-narrowed
+/// operandWindow (literal, guard-narrowed parameter, or windowed local)
+/// through Callee's parameters instead of this unit's own plain
+/// literal/declared-type-window/local reading (callResultWindowOf's own
+/// argument reader, unaware of any enclosing guard). ArgumentWindow is
+/// called once per positional argument Call carries (already
+/// IgnoreParenImpCasts'd, with a CXXDefaultArgExpr already peeled to
+/// its own default expression) and may return std::nullopt for a shape
+/// it does not read, which declines the whole call the same way a
+/// missing window declines callResultWindowOf. Every other floor is
+/// identical: Callee needs a body IN THIS TU consisting of exactly one
+/// top-level `return <expr>;`, every callee PARAMETER must be a
+/// fixed-width signed integer, and the return expression must be a
+/// bare parameter or one +/- application the same substitute() this
+/// unit already runs reads.
+std::optional<SignedWindow> callResultWindowThroughCallee(
+    clang::ASTContext &Context, const clang::FunctionDecl *Callee,
+    const clang::CallExpr *Call,
+    const std::function<std::optional<SignedWindow>(const clang::Expr *)>
+        &ArgumentWindow);
+
+/// A bodiless callee's declared RETURN TYPE read as its own full
+/// representable window — the TYPE is the whole image, since the
+/// checker has no return expression to read at all (no body anywhere
+/// in the TU). TypeName is the return type's own spelling
+/// (QualType::getAsString(), e.g. "int32_t") — a diagnostic quoting
+/// this arm's flowing window states the TYPE NAME, not a numeric
+/// interval, since the type itself (not any narrower derived window)
+/// is what the checker actually knows here.
+struct BodilessReturnWindow {
+  SignedWindow Window;
+  std::string TypeName;
+};
+
+/// The declared-return-type window for a call whose resolved DIRECT
+/// CALLEE carries no body anywhere in its own redeclaration chain (the
+/// same no-body test ExternalModule.cpp's own isExternalFunctionCall
+/// applies for recognition; this reader is agnostic to project-root
+/// location, since a call-result window is owed the same way whether
+/// the bodiless callee lives in this project or an external library),
+/// AND whose declared return type is a fixed-width signed integer
+/// carrying NO rfl::Validator wrapper (readDeclaredValidator returns
+/// std::nullopt for it) — a refined return type is a narrower
+/// declared set this reader does not widen past, left to whichever
+/// unit already judges a declared-refinement-typed value. std::nullopt
+/// when Call has no resolved direct callee, the callee has a body
+/// somewhere in the TU, the return type is not a fixed-width signed
+/// integer (void, a class type, a pointer, ...), or the return type
+/// carries its own rfl::Validator wrapper.
+std::optional<BodilessReturnWindow>
+bodilessDeclaredReturnWindow(clang::ASTContext &Context,
+                             const clang::CallExpr *Call);
+
+/// A call's own declared-refinement RETURN WINDOW, read off Call's own
+/// static TYPE (CallExpr::getType(), [expr.call]: a call expression's
+/// type is its callee's return type, whether the callee is a resolved
+/// FunctionDecl OR a function-pointer VALUE — `Age (*fp)(int32_t)`
+/// called as `fp(x)` has type Age exactly the way a direct call to a
+/// function declared `Age f(int32_t)` would, so this reader needs no
+/// callee resolution at all, unlike bodilessDeclaredReturnWindow/
+/// callResultWindowOf, which both need the resolved FunctionDecl to
+/// read a body or a bare integral return type). std::nullopt unless
+/// Call's own type reads as an `rfl::Validator<...>` declaration
+/// (readDeclaredValidator succeeds on it) whose UNDERLYING type is
+/// itself a fixed-width signed integer with a NumericBound window
+/// (declaredNumericWindow succeeds) — a Validator return over a
+/// non-integer or non-windowed underlying type is a shape this reader
+/// does not fold, left undetermined by the caller's own ladder. A
+/// Validator-stated return OUTRANKS bodilessDeclaredReturnWindow's raw-
+/// type reading (the declared set is narrower and more informative than
+/// the type's own full range), so a caller consulting both tries this
+/// one FIRST.
+std::optional<SignedWindow>
+declaredValidatorReturnWindow(clang::ASTContext &Context,
+                              const clang::CallExpr *Call);
 
 } // namespace clang::tidy::refined
 

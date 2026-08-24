@@ -190,15 +190,20 @@ guardedFloatParamWindow(const clang::ParmVarDecl *Param,
                          const std::vector<const clang::Expr *>
                              &EnclosingConditions);
 
-/// One binary arithmetic operand's FloatWindow: a float literal read
-/// directly, a local double/float VarDecl's window at this use site
-/// (the straight-line-plus-one-if derivation), or a bare ParmVarDecl
+/// One binary arithmetic operand's FloatWindow: a float or integer
+/// literal read directly, a local double/float VarDecl's window at
+/// this use site (the straight-line-plus-one-if derivation, which
+/// itself now also folds in a recognized no-seam <cmath> call result
+/// stored as the local's own initializer or assigned value — see
+/// FloatPremise.cpp's assignedFloatValueWindow), or a bare ParmVarDecl
 /// dominated by a two-sided enclosing guard (guardedFloatParamWindow,
 /// against EnclosingConditions — every `if` condition whose
 /// THEN-branch encloses this operand's own use site). Returns
-/// std::nullopt for anything else (a call result, a field access, an
-/// unguarded or one-sided-guarded bare parameter, ...) — the caller
-/// declines the whole derivation rather than guess at an unread shape.
+/// std::nullopt for anything else (a call result read as THIS
+/// operand directly, rather than through a local var's initializer; a
+/// field access; an unguarded or one-sided-guarded bare parameter;
+/// ...) — the caller declines the whole derivation rather than guess
+/// at an unread shape.
 /// Exposed (moved out of FloatPremise.cpp's own anonymous namespace)
 /// so a second consumer — the fact exporter, deriving a function's
 /// return window rather than reporting a diagnostic — can read the

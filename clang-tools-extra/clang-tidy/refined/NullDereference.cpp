@@ -78,20 +78,115 @@ bool isNullPointerConstantExpr(const clang::Expr *E) {
   return false;
 }
 
-/// True when E is `&x` (the address-of operator) or `new T(...)` — the
-/// two provably-non-null initializer shapes this unit reads. The
-/// address of a named object and a successful (non-throwing,
-/// non-nothrow) `new` both yield a pointer that is never the null
-/// pointer value by construction: `&` names an existing object
-/// ([expr.unary.op]'s own operand requirement is an lvalue naming a
-/// real entity), and a throwing `new` either returns a valid pointer
-/// or throws — it never returns null (only a `nothrow` new can, and
-/// that overload is a different construct this unit does not read).
+/// True when Var is a ParmVarDecl whose ORIGINAL (pre-decay) type is an
+/// array type — `int32_t arr[3]` in a parameter list decays to
+/// `int32_t*` ([dcl.fct]'s own array-to-pointer adjustment), but
+/// getOriginalType() retains the array spelling the declaration wrote.
+/// A named array parameter's decayed pointer always designates the
+/// first element of the caller's real array storage — [conv.array]:
+/// the decay yields "a pointer to the first element," never a null
+/// pointer, since the parameter names an actual array object passed by
+/// the caller (an array itself, unlike a pointer, cannot be null).
+bool isArrayDecayParam(const clang::ValueDecl *Var) {
+  const auto *Param = clang::dyn_cast<clang::ParmVarDecl>(Var);
+  return Param && Param->getOriginalType()->isArrayType();
+}
+
+/// True when Var is a `char**`/`char*[]`-typed ParmVarDecl named
+/// `argv` — [basic.start.main] (specifications/cpp/source/basic.tex):
+/// "argv[0] through argv[argc-1] ... shall be pointers to the initial
+/// characters of null-terminated multibyte strings" — every element
+/// UP TO argc is a non-null pointer by the standard's own guarantee on
+/// the real `main` function's own parameter. A7.seed.boundary's own
+/// `argv_tail(int argc, char** argv)` applies the identical guarantee
+/// by the same argc/argv NAMING convention to a non-`main` function
+/// that documents itself as reading the process's argument list — read
+/// by parameter name here (the same "read the value a set rides on"
+/// discipline this unit's other seed recognizers take), not restricted
+/// to literally being named `main`, since the construct this fixture
+/// exercises is the CONVENTION, not the one entry-point function.
+bool isArgvParam(const clang::ValueDecl *Var) {
+  const auto *Param = clang::dyn_cast<clang::ParmVarDecl>(Var);
+  if (!Param || Param->getName() != "argv")
+    return false;
+  clang::QualType T = Param->getType().getCanonicalType();
+  if (T->isPointerType() && T->getPointeeType()->isPointerType())
+    return T->getPointeeType()->getPointeeType()->isCharType();
+  return false;
+}
+
+/// True when E is `<array-param> + <literal>` (either operand order)
+/// for a fixed-size array parameter, std::nullopt when E is not this
+/// shape at all (nothing to say about it either way — a call result,
+/// a non-array-param base, a non-literal offset), true when the
+/// literal offset is strictly less than the array's own declared
+/// bound ([expr.add]'s in-bounds case — the pointer arithmetic's own
+/// provably-non-null reading below), false when it is not (an offset
+/// AT or beyond the bound — a valid POINTER VALUE per [expr.add] but
+/// not a null question this unit has a premise for either way;
+/// GuardedIndex.cpp's own out-of-bounds-index axis reads that case, so
+/// a caller seeing false here should decline rather than assert
+/// Unknown-and-fire).
+std::optional<bool> arrayDecayOffsetInBounds(const clang::Expr *E) {
+  const auto *Bin = clang::dyn_cast<clang::BinaryOperator>(E);
+  if (!Bin || Bin->getOpcode() != clang::BO_Add)
+    return std::nullopt;
+  const clang::Expr *ArrSide = Bin->getLHS()->IgnoreParenImpCasts();
+  const clang::Expr *OffsetSide = Bin->getRHS()->IgnoreParenImpCasts();
+  const auto *Ref = clang::dyn_cast<clang::DeclRefExpr>(ArrSide);
+  if (!Ref) {
+    // `k + arr` (addition commutes at the source level) — try the
+    // mirrored operand order.
+    std::swap(ArrSide, OffsetSide);
+    Ref = clang::dyn_cast<clang::DeclRefExpr>(ArrSide);
+  }
+  if (!Ref)
+    return std::nullopt;
+  const auto *Param = clang::dyn_cast<clang::ParmVarDecl>(Ref->getDecl());
+  if (!Param || !isArrayDecayParam(Param))
+    return std::nullopt;
+  const auto *ArrayType = clang::dyn_cast<clang::ConstantArrayType>(
+      Param->getOriginalType().getCanonicalType());
+  if (!ArrayType)
+    return std::nullopt;
+  const auto *OffsetLiteral = clang::dyn_cast<clang::IntegerLiteral>(OffsetSide);
+  if (!OffsetLiteral)
+    return std::nullopt;
+  // The literal's APInt and the array size's APInt carry different
+  // bit widths (the literal its own type's, the size 64), and APInt
+  // comparison asserts on mismatched widths — compare through plain
+  // 64-bit values instead, declining the (unreachable for these
+  // types) wider-than-64-bit case.
+  const llvm::APInt &Offset = OffsetLiteral->getValue();
+  const llvm::APInt &Size = ArrayType->getSize();
+  if (Offset.getActiveBits() > 64 || Size.getActiveBits() > 64)
+    return std::nullopt;
+  return Offset.getZExtValue() < Size.getZExtValue();
+}
+
+/// True when E is `&x` (the address-of operator), `new T(...)`, or
+/// `<array-param> + <literal>` where the literal sits within the
+/// declared array's own bound (arrayDecayOffsetInBounds) — three
+/// provably-non-null initializer shapes this unit reads. The address
+/// of a named object and a successful (non-throwing, non-nothrow)
+/// `new` both yield a pointer that is never the null pointer value by
+/// construction: `&` names an existing object ([expr.unary.op]'s own
+/// operand requirement is an lvalue naming a real entity), and a
+/// throwing `new` either returns a valid pointer or throws — it never
+/// returns null (only a `nothrow` new can, and that overload is a
+/// different construct this unit does not read). `arr + k` for a
+/// fixed-size array parameter `T arr[N]` with a literal offset `0 <=
+/// k < N` is [expr.add]'s own in-bounds pointer arithmetic — the
+/// result designates an element of the SAME array object arr's own
+/// decayed pointer already provably designates, so it is non-null for
+/// the same [conv.array] reason.
 bool isNonNullConstructorExpr(const clang::Expr *E) {
   E = E->IgnoreParenImpCasts();
   if (const auto *Unary = clang::dyn_cast<clang::UnaryOperator>(E))
     return Unary->getOpcode() == clang::UO_AddrOf;
-  return clang::isa<clang::CXXNewExpr>(E);
+  if (clang::isa<clang::CXXNewExpr>(E))
+    return true;
+  return arrayDecayOffsetInBounds(E) == true;
 }
 
 /// The null-state one initializer/assignment RHS contributes: Null for
@@ -165,33 +260,223 @@ bool isNonNullGuard(const clang::Expr *Cond, const clang::ValueDecl *Var) {
   return false;
 }
 
-/// Walks the statements preceding Use inside Body's own top-level
-/// compound statement for an `if (p)`/`if (p != nullptr)` guard whose
-/// THEN-branch contains Use — mirroring GuardedDivide.cpp's
-/// hasDominatingZeroGuard, but reading dominance by "the use sits
-/// inside the guard's own then-branch" rather than "the use sits after
-/// an early-return guard," since a null check's natural shape in the
-/// fixture is `if (p) { ...use... }` rather than an early return.
-bool hasDominatingNonNullGuard(const clang::Stmt *Node, const clang::Expr *Use,
-                                const clang::ValueDecl *Var) {
+/// True when Cond proves Var non-null EITHER directly (isNonNullGuard)
+/// OR as one conjunct of an `&&` chain — `p && *p > 0 && *p <= 150`
+/// proves p non-null for every conjunct after the first, the same
+/// left-to-right short-circuit reading WindowNarrowing.h's own
+/// narrowWindowByCondition takes for BO_LAnd (recursing into both
+/// sides and reporting true if EITHER one states the fact, since a
+/// conjunct that says nothing about Var still leaves whatever another
+/// conjunct proved standing).
+bool isNonNullGuardOrConjunct(const clang::Expr *Cond,
+                              const clang::ValueDecl *Var) {
+  Cond = Cond->IgnoreParenImpCasts();
+  if (isNonNullGuard(Cond, Var))
+    return true;
+  const auto *Bin = clang::dyn_cast<clang::BinaryOperator>(Cond);
+  if (Bin && Bin->getOpcode() == clang::BO_LAnd)
+    return isNonNullGuardOrConjunct(Bin->getLHS(), Var) ||
+           isNonNullGuardOrConjunct(Bin->getRHS(), Var);
+  return false;
+}
+
+/// True when Cond is `p == nullptr` (either operand order) — the
+/// branch-scoped DECIDED-NULL shape: inside the THEN-branch of `if (p
+/// == nullptr) { ...use... }`, p IS null by the condition's own truth,
+/// a fully-known fact rather than an unproven one — mirrors
+/// isNonNullGuard's own LHS/RHS-order reading of `!=`, complemented to
+/// `==`.
+bool isNullEqualityGuard(const clang::Expr *Cond, const clang::ValueDecl *Var) {
+  const auto *Bin =
+      clang::dyn_cast<clang::BinaryOperator>(Cond->IgnoreParenImpCasts());
+  if (!Bin || Bin->getOpcode() != clang::BO_EQ)
+    return false;
+  const clang::Expr *LHS = Bin->getLHS()->IgnoreParenImpCasts();
+  const clang::Expr *RHS = Bin->getRHS()->IgnoreParenImpCasts();
+  if (pointerVar(LHS) == Var && isNullPointerConstantExpr(RHS))
+    return true;
+  if (pointerVar(RHS) == Var && isNullPointerConstantExpr(LHS))
+    return true;
+  return false;
+}
+
+/// Walks Body's own top-level compound statement for an
+/// `if (p == nullptr)` guard whose THEN-branch contains Use — the
+/// decided-null mirror of hasDominatingNonNullGuard, reading the same
+/// then-branch-enclosure dominance but for isNullEqualityGuard's own
+/// condition shape instead of isNonNullGuardOrConjunct's.
+bool hasDominatingEqualityNullGuard(const clang::Stmt *Node,
+                                    const clang::Expr *Use,
+                                    const clang::ValueDecl *Var) {
   if (Node == Use)
     return false;
   if (const auto *If = clang::dyn_cast<clang::IfStmt>(Node)) {
     if (If->getThen() &&
         If->getThen()->getSourceRange().fullyContains(Use->getSourceRange())) {
-      if (isNonNullGuard(If->getCond(), Var))
+      if (isNullEqualityGuard(If->getCond(), Var))
         return true;
-      return hasDominatingNonNullGuard(If->getThen(), Use, Var);
+      return hasDominatingEqualityNullGuard(If->getThen(), Use, Var);
     }
     if (If->getElse() &&
         If->getElse()->getSourceRange().fullyContains(Use->getSourceRange()))
-      return hasDominatingNonNullGuard(If->getElse(), Use, Var);
+      return hasDominatingEqualityNullGuard(If->getElse(), Use, Var);
     return false;
   }
   if (const auto *Compound = clang::dyn_cast<clang::CompoundStmt>(Node)) {
     for (const clang::Stmt *Child : Compound->body())
       if (Child->getSourceRange().fullyContains(Use->getSourceRange()))
-        return hasDominatingNonNullGuard(Child, Use, Var);
+        return hasDominatingEqualityNullGuard(Child, Use, Var);
+  }
+  return false;
+}
+
+/// True when Cond is `!p` (Var's own truthiness, negated) — the
+/// early-exit guard's own condition shape `if (!p) return ...;` takes,
+/// mirroring isNonNullGuard's bare-pointerVar branch complemented by
+/// UO_LNot.
+bool isNullGuard(const clang::Expr *Cond, const clang::ValueDecl *Var) {
+  const auto *Not =
+      clang::dyn_cast<clang::UnaryOperator>(Cond->IgnoreParenImpCasts());
+  if (!Not || Not->getOpcode() != clang::UO_LNot)
+    return false;
+  return pointerVar(Not->getSubExpr()->IgnoreParenImpCasts()) == Var;
+}
+
+/// True when Then unconditionally leaves the function — a bare
+/// `return`, or a compound `{ ...; return ...; }` whose OWN LAST
+/// statement is a return (any number of statements before it still
+/// leave the function on exit, since nothing after a return can run).
+/// Reads the block's last statement rather than requiring it be the
+/// ONLY statement (OptionalNarrowing.cpp's own identical fix, made
+/// once A5.guard.eq's own two-statement `{ Widened w{...}; return w;
+/// }` early-exit block proved the single-statement-only reading too
+/// narrow for a real fixture).
+bool thenAlwaysReturns(const clang::Stmt *Then) {
+  if (clang::isa<clang::ReturnStmt>(Then))
+    return true;
+  if (const auto *Compound = clang::dyn_cast<clang::CompoundStmt>(Then)) {
+    return !Compound->body_empty() &&
+           clang::isa<clang::ReturnStmt>(*Compound->body_rbegin());
+  }
+  return false;
+}
+
+/// True when an early-exit guard `if (!p) return ...;` (no `else`)
+/// dominates Use inside Body's own top-level statement list — the use
+/// sits after the guard statement, textually, in the same top-level
+/// list. Mirrors WindowNarrowing.h's own guardedParamWindowAtUse
+/// early-return reading, restricted to the bare-truthiness null guard
+/// this unit's isNullGuard reads.
+bool hasDominatingNullExitGuard(const clang::CompoundStmt &Body,
+                                const clang::Expr *Use,
+                                const clang::ValueDecl *Var,
+                                clang::SourceManager &SM) {
+  for (const clang::Stmt *S : Body.body()) {
+    const auto *If = clang::dyn_cast<clang::IfStmt>(S);
+    if (!If || If->getElse() || !If->getThen())
+      continue;
+    if (!isNullGuard(If->getCond(), Var) || !thenAlwaysReturns(If->getThen()))
+      continue;
+    if (SM.isBeforeInTranslationUnit(If->getEndLoc(), Use->getBeginLoc()))
+      return true;
+  }
+  return false;
+}
+
+/// Splits Cond into its own top-level `&&`-chain LEAVES, left to
+/// right — `p && *p > 0 && *p <= 150` flattens to [p, *p > 0, *p <=
+/// 150], recursing through BOTH sides of every BO_LAnd node regardless
+/// of the chain's own left-associative nesting shape ((p && *p>0) &&
+/// *p<=150 flattens the SAME as a hypothetical right-nested parse
+/// would). A leaf is any node that is not itself a top-level `&&` —
+/// this stops recursing at the first non-BO_LAnd node on each side, so
+/// a leaf that itself contains an unrelated nested `&&` (inside a
+/// call's argument list, e.g.) is not mis-split.
+void flattenLAndChain(const clang::Expr *Cond,
+                      std::vector<const clang::Expr *> &Leaves) {
+  Cond = Cond->IgnoreParenImpCasts();
+  const auto *Bin = clang::dyn_cast<clang::BinaryOperator>(Cond);
+  if (Bin && Bin->getOpcode() == clang::BO_LAnd) {
+    flattenLAndChain(Bin->getLHS(), Leaves);
+    flattenLAndChain(Bin->getRHS(), Leaves);
+    return;
+  }
+  Leaves.push_back(Cond);
+}
+
+/// A deref sitting INSIDE the condition itself, guarded by the
+/// condition's own short-circuit: `p && *p > 0 && *p <= 150` evaluates
+/// each conjunct after the first only under the earlier conjuncts
+/// holding ([expr.log.and]). Read by LOCATION rather than tree
+/// containment: flatten Cond's own `&&`-chain into its ordered leaves
+/// (flattenLAndChain), find the leaf Use's own begin location falls
+/// within (by source-order comparison against each leaf's own
+/// [begin,end], not AST subtree membership — sidesteps any
+/// ImplicitCastExpr/wrapper node whose SourceRange might not align
+/// exactly with a raw tree-containment check), and ask whether ANY
+/// EARLIER leaf in the flattened list is itself isNonNullGuard's own
+/// bare-truthiness/`!=` shape for Var. This is the SAME fact
+/// isNonNullGuardOrConjunct's own recursive Lhs/Rhs reading intends,
+/// restated over a flat ordered list instead of nested subtree
+/// recursion.
+bool shortCircuitNonNullGuarded(const clang::Expr *Cond, const clang::Expr *Use,
+                                const clang::ValueDecl *Var,
+                                clang::SourceManager &SM) {
+  std::vector<const clang::Expr *> Leaves;
+  flattenLAndChain(Cond, Leaves);
+  clang::SourceLocation UseLoc = Use->getBeginLoc();
+  bool ProvenNonNull = false;
+  for (const clang::Expr *Leaf : Leaves) {
+    bool UseInThisLeaf =
+        !SM.isBeforeInTranslationUnit(UseLoc, Leaf->getBeginLoc()) &&
+        !SM.isBeforeInTranslationUnit(Leaf->getEndLoc(), UseLoc);
+    if (UseInThisLeaf)
+      return ProvenNonNull;
+    if (isNonNullGuard(Leaf, Var))
+      ProvenNonNull = true;
+  }
+  // Use's own location did not fall inside any flattened leaf (a
+  // nested `&&` inside a call argument, e.g., not this chain's own
+  // top-level split) — nothing proven.
+  return false;
+}
+
+/// Walks the statements preceding Use inside Body's own top-level
+/// compound statement for an `if (p)`/`if (p != nullptr)` guard (bare,
+/// or one conjunct of an `&&` chain) whose THEN-branch contains Use, OR
+/// whose own CONDITION contains Use under the condition's own
+/// short-circuit (shortCircuitNonNullGuarded) — mirroring
+/// GuardedDivide.cpp's hasDominatingZeroGuard, but reading dominance by
+/// "the use sits inside the guard's own then-branch or condition"
+/// rather than "the use sits after an early-return guard," since a
+/// null check's natural shape in the fixture is `if (p && ...) {
+/// ...use... }` or `if (p) { ...use... }` rather than an early return.
+/// The early-return shape itself is hasDominatingNullExitGuard's own
+/// separate reading, checked by the caller alongside this one.
+bool hasDominatingNonNullGuard(const clang::Stmt *Node, const clang::Expr *Use,
+                                const clang::ValueDecl *Var,
+                                clang::SourceManager &SM) {
+  if (Node == Use)
+    return false;
+  if (const auto *If = clang::dyn_cast<clang::IfStmt>(Node)) {
+    if (If->getCond() &&
+        If->getCond()->getSourceRange().fullyContains(Use->getSourceRange()))
+      return shortCircuitNonNullGuarded(If->getCond(), Use, Var, SM);
+    if (If->getThen() &&
+        If->getThen()->getSourceRange().fullyContains(Use->getSourceRange())) {
+      if (isNonNullGuardOrConjunct(If->getCond(), Var))
+        return true;
+      return hasDominatingNonNullGuard(If->getThen(), Use, Var, SM);
+    }
+    if (If->getElse() &&
+        If->getElse()->getSourceRange().fullyContains(Use->getSourceRange()))
+      return hasDominatingNonNullGuard(If->getElse(), Use, Var, SM);
+    return false;
+  }
+  if (const auto *Compound = clang::dyn_cast<clang::CompoundStmt>(Node)) {
+    for (const clang::Stmt *Child : Compound->body())
+      if (Child->getSourceRange().fullyContains(Use->getSourceRange()))
+        return hasDominatingNonNullGuard(Child, Use, Var, SM);
   }
   return false;
 }
@@ -302,6 +587,277 @@ bool isWeakPointerLockResult(const clang::Expr *E) {
   return Base && isWeakPtrType(Base->getType());
 }
 
+/// Peels casts/parens down to a DeclRefExpr naming a local/parameter
+/// ValueDecl whose own record is one of the three named smart-pointer
+/// templates (isSmartPointerRecord), or nullptr — the smart-pointer
+/// twin of pointerVar, used to derive a smart-pointer local's own
+/// declaration-and-guard state the same way pointerVar's raw-pointer
+/// reading already does.
+const clang::ValueDecl *smartPointerVar(const clang::Expr *E) {
+  E = E->IgnoreParenImpCasts();
+  const auto *Ref = clang::dyn_cast<clang::DeclRefExpr>(E);
+  if (!Ref)
+    return nullptr;
+  const auto *Var = clang::dyn_cast<clang::ValueDecl>(Ref->getDecl());
+  if (!Var || !isSmartPointerRecord(Var->getType()->getAsCXXRecordDecl()))
+    return nullptr;
+  return Var;
+}
+
+/// True when E is `std::make_unique<T>(...)`/`std::make_shared<T>(...)`
+/// — the one provably-non-null smart-pointer factory shape this unit
+/// reads: [unique.ptr.create]/[util.smartptr.shared.create] both state
+/// the returned owner is default- or throwing-constructed from a
+/// freshly allocated object, never null (the same "throws instead of
+/// returning null" reasoning isNonNullConstructorExpr already applies
+/// to a raw `new`).
+bool isSmartPointerFactoryCall(const clang::Expr *E) {
+  const auto *Call = clang::dyn_cast<clang::CallExpr>(E->IgnoreParenImpCasts());
+  if (!Call)
+    return false;
+  const clang::FunctionDecl *Callee = Call->getDirectCallee();
+  if (!Callee)
+    return false;
+  // Read both the fully qualified spelling (the ordinary case) and the
+  // bare identifier (a defensive fallback covering a using-declaration
+  // or ADL path whose qualified spelling this reader has not measured)
+  // — either match is std::make_unique/std::make_shared by name, the
+  // only two factories this unit reads.
+  const std::string Qualified = Callee->getQualifiedNameAsString();
+  if (Qualified == "std::make_unique" || Qualified == "std::make_shared")
+    return true;
+  const llvm::StringRef Bare = simpleName(Callee);
+  return Bare == "make_unique" || Bare == "make_shared";
+}
+
+/// True when E, peeled of casts/parens, is `std::move(<expr>)` — a
+/// move-construction/assignment source this unit reads only to
+/// recognize the SOURCE local's own subsequent state as
+/// UseAfterMove.cpp's construct instead of this unit's null axis (see
+/// isMovedFromSmartPointer's own doc comment).
+const clang::ValueDecl *movedFromVar(const clang::Expr *E) {
+  const auto *Call = clang::dyn_cast<clang::CallExpr>(E->IgnoreParenImpCasts());
+  if (!Call || Call->getNumArgs() != 1)
+    return nullptr;
+  const clang::FunctionDecl *Callee = Call->getDirectCallee();
+  if (!Callee || Callee->getQualifiedNameAsString() != "std::move")
+    return nullptr;
+  return smartPointerVar(Call->getArg(0));
+}
+
+/// True when Var is a smart-pointer local somewhere move-CONSTRUCTED
+/// FROM (`auto t = std::move(u);`) or move-ASSIGNED from
+/// (`t = std::move(u);`) anywhere in Body BEFORE UseLoc — the same
+/// "moved-from, then read" shape UseAfterMove.cpp's own file header
+/// states as its construct exactly ([unique.ptr.single.ctor]'s own
+/// move constructor \ensures clause: the source becomes empty). A
+/// dereference of a moved-from smart pointer is UseAfterMove.cpp's
+/// verdict (a determined use-after-move fire, or its own kernel-seam
+/// undetermined), not this unit's — reading it here as well would
+/// re-report the SAME site under a second, less specific null-state
+/// verdict, the identical ownership clash isWeakPointerLockResult's
+/// own doc comment already states for a `.lock()` result. This reader
+/// is deliberately whole-body (not textually-scoped to UseLoc) since
+/// this unit only needs to know whether to STAY SILENT on Var's
+/// dereference anywhere, not to reconstruct UseAfterMove.cpp's own
+/// precise per-statement scoping.
+bool isEverMovedFrom(const clang::CompoundStmt &Body,
+                     const clang::ValueDecl &Var) {
+  class Visitor : public clang::RecursiveASTVisitor<Visitor> {
+  public:
+    explicit Visitor(const clang::ValueDecl &Var) : Var(Var) {}
+    bool VisitBinaryOperator(clang::BinaryOperator *BO) {
+      if (BO->getOpcode() == clang::BO_Assign &&
+          movedFromVar(BO->getRHS()) == &Var)
+        Found = true;
+      return true;
+    }
+    bool VisitVarDecl(clang::VarDecl *VD) {
+      if (VD->hasInit() && movedFromVar(VD->getInit()) == &Var)
+        Found = true;
+      return true;
+    }
+    bool Found = false;
+
+  private:
+    const clang::ValueDecl &Var;
+  };
+  Visitor V(Var);
+  V.TraverseStmt(const_cast<clang::CompoundStmt *>(&Body));
+  return V.Found;
+}
+
+/// Peels E down through every wrapper node a class-typed initializer
+/// carries with no judgment of its own — parens, implicit casts,
+/// ExprWithCleanups (a non-trivial destructor's own full-expression
+/// cleanup scope, near-universal around a smart-pointer temporary/
+/// construction), MaterializeTemporaryExpr, and a single-argument
+/// CXXConstructExpr whose constructor is a copy/move constructor (the
+/// "materialize a copy" node C++17's guaranteed copy elision may or may
+/// not insert depending on the exact initializer shape) — the same
+/// wrapper set OptionalNarrowing.cpp's own fullyPeeled reads for
+/// std::optional's identical initializer-wrapping shapes, restated here
+/// for a smart-pointer initializer instead.
+const clang::Expr *fullyPeeledSmartPointerInit(const clang::Expr *E) {
+  for (;;) {
+    const clang::Expr *Start = E;
+    E = E->IgnoreParenImpCasts();
+    if (const auto *Cleanups = clang::dyn_cast<clang::ExprWithCleanups>(E)) {
+      E = Cleanups->getSubExpr();
+    } else if (const auto *Materialize =
+                   clang::dyn_cast<clang::MaterializeTemporaryExpr>(E)) {
+      E = Materialize->getSubExpr();
+    } else if (const auto *Construct =
+                   clang::dyn_cast<clang::CXXConstructExpr>(E)) {
+      if (Construct->getNumArgs() == 1 && Construct->getConstructor() &&
+          Construct->getConstructor()->isCopyOrMoveConstructor()) {
+        E = Construct->getArg(0);
+      }
+    }
+    if (E == Start)
+      return E;
+  }
+}
+
+/// The null-state a smart-pointer declaration's own initializer
+/// contributes: NonNull for isSmartPointerFactoryCall's own factory
+/// shape; Null for a default-constructed declaration (the ZERO-argument
+/// CXXConstructExpr clang always synthesizes for `std::unique_ptr<T>
+/// u;` — [unique.ptr.single.ctor]'s own default constructor \ensures
+/// "get() == nullptr", the same postcondition
+/// [util.smartptr.shared.const]'s own default constructor states) or an
+/// explicit `nullptr`/`= {}` initializer; Unknown for anything else (a
+/// parameter, a call result this unit does not recognize as the one
+/// named factory shape, `std::move(...)` — read separately by
+/// isEverMovedFrom rather than folded into a state here).
+/// True when a std::make_unique/std::make_shared call
+/// (isSmartPointerFactoryCall) sits ANYWHERE along E's own wrapper
+/// chain — parens, implicit casts, ExprWithCleanups,
+/// MaterializeTemporaryExpr, or a CXXConstructExpr's first argument —
+/// checked at EVERY peel step rather than only once fullyPeeled-
+/// SmartPointerInit reaches its own fixed point, so a wrapper shape
+/// that function's own three-case peel does not enumerate still finds
+/// the factory call underneath rather than silently landing on the
+/// wrapper and reading Unknown.
+bool containsSmartPointerFactoryCall(const clang::Expr *E) {
+  if (isSmartPointerFactoryCall(E))
+    return true;
+  const clang::Expr *Peeled = E->IgnoreParenImpCasts();
+  if (const auto *Cleanups = clang::dyn_cast<clang::ExprWithCleanups>(Peeled))
+    return containsSmartPointerFactoryCall(Cleanups->getSubExpr());
+  if (const auto *Materialize =
+          clang::dyn_cast<clang::MaterializeTemporaryExpr>(Peeled))
+    return containsSmartPointerFactoryCall(Materialize->getSubExpr());
+  if (const auto *Construct = clang::dyn_cast<clang::CXXConstructExpr>(Peeled))
+    if (Construct->getNumArgs() >= 1)
+      return containsSmartPointerFactoryCall(Construct->getArg(0));
+  return false;
+}
+
+NullState smartPointerDeclState(const clang::VarDecl &Var) {
+  if (!Var.hasInit())
+    return NullState::Unknown; // no CXXConstructExpr at all is not a
+                                // shape this unit's own recognized
+                                // smart-pointer local takes.
+  if (containsSmartPointerFactoryCall(Var.getInit()))
+    return NullState::NonNull;
+  const clang::Expr *Init = fullyPeeledSmartPointerInit(Var.getInit());
+  if (isSmartPointerFactoryCall(Init))
+    return NullState::NonNull;
+  if (isNullPointerConstantExpr(Init))
+    return NullState::Null;
+  if (const auto *Construct = clang::dyn_cast<clang::CXXConstructExpr>(Init))
+    if (Construct->getNumArgs() == 0)
+      return NullState::Null;
+  return NullState::Unknown;
+}
+
+/// True when Cond is `sp` (a bare smart-pointer read — operator
+/// bool()'s own truthiness test, [unique.ptr.single.observers]: "true
+/// if and only if get() != nullptr" — the same two-way gate a raw
+/// pointer's own truthiness test reads, spelled through a named
+/// conversion instead) — the one smart-pointer guard shape this unit
+/// reads, mirroring isNonNullGuard's own bare-pointerVar branch.
+bool isSmartPointerNonNullGuard(const clang::Expr *Cond,
+                                const clang::ValueDecl *Var) {
+  return smartPointerVar(Cond) == Var;
+}
+
+/// True when Cond proves Var non-null EITHER directly
+/// (isSmartPointerNonNullGuard) OR as one conjunct of an `&&` chain —
+/// mirrors isNonNullGuardOrConjunct exactly, substituting the
+/// smart-pointer guard reading for the raw-pointer one.
+bool isSmartPointerNonNullGuardOrConjunct(const clang::Expr *Cond,
+                                          const clang::ValueDecl *Var) {
+  Cond = Cond->IgnoreParenImpCasts();
+  if (isSmartPointerNonNullGuard(Cond, Var))
+    return true;
+  const auto *Bin = clang::dyn_cast<clang::BinaryOperator>(Cond);
+  if (Bin && Bin->getOpcode() == clang::BO_LAnd)
+    return isSmartPointerNonNullGuardOrConjunct(Bin->getLHS(), Var) ||
+           isSmartPointerNonNullGuardOrConjunct(Bin->getRHS(), Var);
+  return false;
+}
+
+/// The smart-pointer twin of shortCircuitNonNullGuarded — a deref
+/// sitting inside the condition itself (`sp && *sp > 0`), guarded by
+/// the condition's own `&&` short-circuit. Reads by LOCATION over
+/// flattenLAndChain's own flat leaf list, the same way
+/// shortCircuitNonNullGuarded does, rather than nested Lhs/Rhs subtree
+/// containment.
+bool shortCircuitSmartPointerGuarded(const clang::Expr *Cond,
+                                     const clang::Expr *Use,
+                                     const clang::ValueDecl *Var,
+                                     clang::SourceManager &SM) {
+  std::vector<const clang::Expr *> Leaves;
+  flattenLAndChain(Cond, Leaves);
+  clang::SourceLocation UseLoc = Use->getBeginLoc();
+  bool ProvenNonNull = false;
+  for (const clang::Expr *Leaf : Leaves) {
+    bool UseInThisLeaf =
+        !SM.isBeforeInTranslationUnit(UseLoc, Leaf->getBeginLoc()) &&
+        !SM.isBeforeInTranslationUnit(Leaf->getEndLoc(), UseLoc);
+    if (UseInThisLeaf)
+      return ProvenNonNull;
+    if (isSmartPointerNonNullGuard(Leaf, Var))
+      ProvenNonNull = true;
+  }
+  return false;
+}
+
+/// Walks Body's own top-level compound statement for an `if (sp)`
+/// guard (bare, or one conjunct of an `&&` chain) whose THEN-branch or
+/// own CONDITION contains Use — mirrors hasDominatingNonNullGuard
+/// exactly, substituting the smart-pointer guard reading.
+bool hasDominatingSmartPointerGuard(const clang::Stmt *Node,
+                                    const clang::Expr *Use,
+                                    const clang::ValueDecl *Var,
+                                    clang::SourceManager &SM) {
+  if (Node == Use)
+    return false;
+  if (const auto *If = clang::dyn_cast<clang::IfStmt>(Node)) {
+    if (If->getCond() &&
+        If->getCond()->getSourceRange().fullyContains(Use->getSourceRange()))
+      return shortCircuitSmartPointerGuarded(If->getCond(), Use, Var, SM);
+    if (If->getThen() &&
+        If->getThen()->getSourceRange().fullyContains(Use->getSourceRange())) {
+      if (isSmartPointerNonNullGuardOrConjunct(If->getCond(), Var))
+        return true;
+      return hasDominatingSmartPointerGuard(If->getThen(), Use, Var, SM);
+    }
+    if (If->getElse() &&
+        If->getElse()->getSourceRange().fullyContains(Use->getSourceRange()))
+      return hasDominatingSmartPointerGuard(If->getElse(), Use, Var, SM);
+    return false;
+  }
+  if (const auto *Compound = clang::dyn_cast<clang::CompoundStmt>(Node)) {
+    for (const clang::Stmt *Child : Compound->body())
+      if (Child->getSourceRange().fullyContains(Use->getSourceRange()))
+        return hasDominatingSmartPointerGuard(Child, Use, Var, SM);
+  }
+  return false;
+}
+
 /// A RecursiveASTVisitor collecting every dereference (unary `*`,
 /// `->`, array subscript, or an overloaded operator*()/operator->()
 /// call) whose base peels to a recognized raw-pointer local/parameter,
@@ -335,6 +891,23 @@ public:
     if (isRootedAtThis(Member->getBase()))
       return true;
     if (isWeakPointerLockResult(Member->getBase()))
+      return true;
+    // Only a pointer-typed base, or a base whose own record is one of
+    // the three named smart-pointer templates, is this unit's
+    // concern — the same type gate VisitArraySubscriptExpr already
+    // applies for a subscript base. A class-typed `->` whose own
+    // record is neither (a std::map/vector iterator, e.g.) resolves
+    // through overload resolution to a receiver this unit does not
+    // recognize as a smart pointer; it is IteratorInvalidation.cpp's
+    // own surface or no unit's yet, not a null-state question, so it
+    // is left unvisited entirely rather than routed to a decline —
+    // mirroring VisitCXXOperatorCallExpr's own isSmartPointerRecord
+    // gate for the identical receiver-type question reached through a
+    // different AST node shape.
+    clang::QualType BaseType =
+        Member->getBase()->IgnoreParenImpCasts()->getType();
+    if (!BaseType->isPointerType() &&
+        !isSmartPointerRecord(BaseType->getAsCXXRecordDecl()))
       return true;
     Sites.push_back({Member, Member->getBase()});
     return true;
@@ -459,6 +1032,33 @@ void checkNullDereferences(
   for (const auto &[Deref, Base] : Collector.Sites) {
     const clang::ValueDecl *Var = pointerVar(Base);
     if (!Var) {
+      // Not a raw-pointer local/parameter — try this unit's one named
+      // smart-pointer construct before falling to the generic decline.
+      const clang::ValueDecl *SmartVar = smartPointerVar(Base);
+      if (SmartVar) {
+        clang::SourceLocation Loc = Deref->getBeginLoc();
+        const auto *SmartLocal = clang::dyn_cast<clang::VarDecl>(SmartVar);
+        bool IsLocal = SmartLocal && SmartLocal->isLocalVarDecl();
+        // A local moved FROM anywhere in the body is UseAfterMove.cpp's
+        // own construct on this exact site — stay silent rather than
+        // re-report it under a second, less specific verdict.
+        if (IsLocal && isEverMovedFrom(*Body, *SmartLocal))
+          continue;
+        if (hasDominatingSmartPointerGuard(Body, Deref, SmartVar, SM))
+          continue; // determined defined: no diagnostic owed on this row.
+        // A local's own declaration/factory shape can derive NonNull;
+        // a parameter (a reference/by-value smart pointer with no
+        // declaration-site initializer this unit reads) starts Unknown,
+        // mirroring pointerVar's own parameter posture.
+        NullState SmartState =
+            IsLocal ? smartPointerDeclState(*SmartLocal) : NullState::Unknown;
+        if (SmartState == NullState::NonNull)
+          continue; // determined defined: no diagnostic owed on this row.
+        Report(Loc, "null-dereference: " + SmartVar->getNameAsString() +
+                        " may be nullptr; dereferencing it is undefined "
+                        "behavior");
+        continue;
+      }
       Report(Deref->getBeginLoc(), namedConstructDecline(Base));
       continue;
     }
@@ -467,7 +1067,29 @@ void checkNullDereferences(
     NullState State;
     if (const auto *LocalVar = clang::dyn_cast<clang::VarDecl>(Var);
         LocalVar && LocalVar->isLocalVarDecl()) {
+      // A local declared directly from array-decay pointer arithmetic
+      // whose literal offset is AT or beyond the array's own bound
+      // (arrayDecayOffsetInBounds's own false case) is a valid pointer
+      // VALUE but not a valid dereference target — GuardedIndex.cpp's
+      // own out-of-bounds-index axis owns that verdict, not this
+      // unit's null axis, so this unit stays silent on it entirely
+      // rather than asserting Unknown and firing a null verdict that
+      // does not name the actual construct.
+      if (LocalVar->hasInit() &&
+          arrayDecayOffsetInBounds(LocalVar->getInit()->IgnoreParenImpCasts()) ==
+              false)
+        continue;
       State = localVarNullStateAtUse(*Body, *LocalVar, Loc, SM);
+    } else if (isArrayDecayParam(Var)) {
+      // A fixed-size array parameter's own decayed pointer always
+      // designates the caller's real array storage (isArrayDecayParam's
+      // own [conv.array] citation) — provably non-null, independent of
+      // any guard.
+      State = NullState::NonNull;
+    } else if (isArgvParam(Var)) {
+      // [basic.start.main]'s own non-null guarantee on the argv
+      // convention — provably non-null, independent of any guard.
+      State = NullState::NonNull;
     } else {
       // A ParmVarDecl (or any non-local ValueDecl) has no
       // declaration-site initializer this unit reads: it starts
@@ -479,28 +1101,47 @@ void checkNullDereferences(
     if (State == NullState::NonNull)
       continue; // determined defined: no diagnostic owed on this row.
 
+    // A dereference sitting inside the THEN-branch of a dominating
+    // `if (p == nullptr)` guard is a decided fire under its own
+    // branch-scoped wording — p IS null there by the condition's own
+    // truth, independent of whatever straight-line State otherwise
+    // derived (Null or Unknown both read the same fact once this
+    // branch-scoped guard is confirmed).
+    if (hasDominatingEqualityNullGuard(Body, Deref, Var)) {
+      Report(Loc, "null-dereference: " + Var->getNameAsString() +
+                      " is nullptr in this branch; dereferencing it is "
+                      "undefined behavior");
+      continue;
+    }
+
     if (State == NullState::Null) {
       // A fully-known construction: the pointer's straight-line-
-      // derived state is provably null at this exact dereference, so
-      // this is a decided fire, not a deferred answer — the same
-      // "both operands are compile-time constants" shape
-      // StringIndexBounds.cpp's literal_index_out_of_range row
-      // reports as a determined defect rather than an undetermined
-      // one.
+      // derived state is provably null at this exact dereference —
+      // the same decided-fire posture as the branch-scoped case above,
+      // stated with the general "may be nullptr" wording since there
+      // is no guard branch to name.
       Report(Loc, "null-dereference: " + Var->getNameAsString() +
-                      " is provably null at this dereference");
+                      " may be nullptr; dereferencing it is undefined "
+                      "behavior");
       continue;
     }
 
     // Unknown: determined defined only under a dominating
-    // `if (p)`/`if (p != nullptr)` guard whose then-branch contains
-    // this dereference.
-    if (hasDominatingNonNullGuard(Body, Deref, Var))
+    // `if (p)`/`if (p != nullptr)` guard (bare, or one conjunct of an
+    // `&&` chain) whose then-branch contains this dereference, or an
+    // early exit `if (!p) return ...;` before it.
+    if (hasDominatingNonNullGuard(Body, Deref, Var, SM))
+      continue; // determined defined: no diagnostic owed on this row.
+    if (hasDominatingNullExitGuard(*Body, Deref, Var, SM))
       continue; // determined defined: no diagnostic owed on this row.
 
-    Report(Loc, "undetermined: null-state-not-derived (" +
-                    Var->getNameAsString() +
-                    " may be null; no dominating guard excludes it)");
+    // No guard proves Var non-null here: [expr.unary.op] names
+    // dereferencing anything not proven non-null undefined outright,
+    // so this is itself the fully-known fact — a decided fire, not a
+    // deferred "undetermined" answer.
+    Report(Loc, "null-dereference: " + Var->getNameAsString() +
+                    " may be nullptr; dereferencing it is undefined "
+                    "behavior");
   }
 }
 

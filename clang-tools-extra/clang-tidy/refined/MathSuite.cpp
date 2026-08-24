@@ -438,6 +438,69 @@ bool isLogFamily(llvm::StringRef Name) {
 
 } // namespace
 
+std::optional<FloatWindow>
+noSeamMathCallWindow(clang::ASTContext &Context, const clang::CompoundStmt &Body,
+                      const clang::CallExpr *Call,
+                      const std::vector<const clang::Expr *>
+                          &EnclosingConditions) {
+  const clang::FunctionDecl *Callee = stdFreeFunctionCallee(Call);
+  if (!Callee)
+    return std::nullopt;
+  llvm::StringRef Name = simpleName(Callee);
+  if (!isRecognizedMathName(Name))
+    return std::nullopt;
+
+  std::vector<const clang::Expr *> Args;
+  for (const clang::Expr *Arg : Call->arguments())
+    Args.push_back(Arg);
+
+  // math.3: min/max/abs/rounding — local, exact, no kernel ask, the
+  // same family checkMathSuite's own loop answers without a Seam.
+  if (Name == "min" || Name == "max" || Name == "abs" ||
+      isRoundingName(Name)) {
+    if (Name == "min" || Name == "max") {
+      if (Args.size() != 2)
+        return std::nullopt;
+      std::optional<FloatWindow> A =
+          floatOperandWindow(Context, Body, Args[0], EnclosingConditions);
+      std::optional<FloatWindow> B =
+          floatOperandWindow(Context, Body, Args[1], EnclosingConditions);
+      if (!A || !B)
+        return std::nullopt;
+      return localArithmeticWindow(Name, *A, &*B);
+    }
+    if (Args.size() != 1)
+      return std::nullopt;
+    std::optional<FloatWindow> A =
+        floatOperandWindow(Context, Body, Args[0], EnclosingConditions);
+    if (!A)
+      return std::nullopt;
+    return localArithmeticWindow(Name, *A, nullptr);
+  }
+
+  // math.1: sqrt is exactly pinned once is_iec559 is confirmed and the
+  // operand's window is provably nonnegative — the same exact-corner
+  // read checkMathSuite's own sqrt branch performs, restated here
+  // without a diagnostic path (a negative or zero-straddling operand,
+  // or an unconfirmed premise, declines rather than reporting, since
+  // this read path serves a WINDOW to a caller composing it into a
+  // larger derivation, not a diagnostic site of its own).
+  if (Name == "sqrt") {
+    if (Args.size() != 1 || !targetIsIEEEBinary64Public(Context))
+      return std::nullopt;
+    std::optional<FloatWindow> A =
+        floatOperandWindow(Context, Body, Args[0], EnclosingConditions);
+    if (!A || A->Lo < 0.0)
+      return std::nullopt;
+    return FloatWindow{std::sqrt(A->Lo), std::sqrt(A->Hi)};
+  }
+
+  // Every other recognized name (cbrt/exp/log/log2/log10/sin/cos/
+  // tan/hypot) needs a KernelSeam this no-seam read path does not
+  // carry — decline honestly rather than serve a wrong answer.
+  return std::nullopt;
+}
+
 void checkMathSuite(
     const clang::FunctionDecl *Function, KernelSeam *Seam,
     const std::function<void(clang::SourceLocation, llvm::StringRef)>

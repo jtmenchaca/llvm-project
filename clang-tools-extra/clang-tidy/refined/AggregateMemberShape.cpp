@@ -144,6 +144,28 @@ std::string memberLabel(const clang::FieldDecl *Field, unsigned Index) {
   return "<index " + std::to_string(Index) + ">";
 }
 
+/// True when a member whose OWN declared type is plain `bool` (never
+/// Validator-wrapped — a member of THAT shape is already skipped
+/// wholesale by isDeclaredRefinementType before reportMemberValue is
+/// ever reached) is fed an initializer of static type `bool`. Every
+/// A4.* fixture's own doc comment states this ruling directly ("a
+/// plain bool field admits it freely"): {true, false} is bool's own
+/// complete value set, so ANY bool-typed expression — a comparison, a
+/// logical and/or/not/xor, a call result statically typed bool — is
+/// SAME-SORT membership into a two-element field with no narrower
+/// window to derive, the determined path with nothing left to record
+/// beyond the sort match itself. Read the same way BoolSortCrossing.cpp's
+/// own isBoolType reads the bool sort, after IgnoreParenImpCasts (the
+/// caller already strips the surrounding casts).
+bool isPlainBoolMemberFedBoolExpr(const clang::FieldDecl *Field,
+                                   const clang::Expr *Init) {
+  if (!Field)
+    return false;
+  if (!Field->getType().getCanonicalType()->isBooleanType())
+    return false;
+  return Init->getType().getCanonicalType()->isBooleanType();
+}
+
 /// Reads Init's own window/length and records it, or names the ONE
 /// genuine refusal — a call result. Handles, in order:
 ///   - an integer literal: the determined path unchanged from before —
@@ -313,7 +335,12 @@ void reportMemberValue(
     // shapes it does not attempt); this position is genuinely a value
     // this unit cannot yet read, not a call result, so it still counts
     // as the same named remainder a call result gets: the value is
-    // present but not derivable by any reader this unit has.
+    // present but not derivable by any reader this unit has — UNLESS
+    // the member is plain bool and this DeclRefExpr is itself
+    // bool-typed (`Flag f{.ok = b};` with `b: bool`), in which case
+    // membership is the whole determination and no window is owed.
+    if (isPlainBoolMemberFedBoolExpr(Field, Init))
+      return;
     Report(Init->getBeginLoc(),
            "undetermined: aggregate-member-value-not-derived (member " +
                Label + "'s initializer reads a declaration whose own "
@@ -338,10 +365,18 @@ void reportMemberValue(
     // not one of the readable forms.
   }
 
-  // Everything else — a CallExpr, a CXXMemberCallExpr, an unrecognized
-  // expression shape — is the ONE genuine refusal: a call's own return
-  // value is not a shape this unit reads, and no interprocedural
+  // Everything else — a CallExpr, a CXXMemberCallExpr, a bool literal,
+  // a comparison/logical/xor expression, an unrecognized expression
+  // shape — is the ONE genuine refusal EXCEPT when the member is plain
+  // bool and Init is itself bool-typed: {true, false} is bool's own
+  // complete value set, so any bool-typed initializer (`!true`, `a &&
+  // b`, `true != true`, a predicate call's own bool result) is
+  // same-sort membership into the field with no window left to derive
+  // — the determined path, no Report call. A call's own return value
+  // otherwise is not a shape this unit reads, and no interprocedural
   // reasoning is attempted to derive it.
+  if (isPlainBoolMemberFedBoolExpr(Field, Init))
+    return;
   Report(Init->getBeginLoc(),
          "undetermined: aggregate-member-call-result-not-derived (member " +
              Label + "'s initializer is a call result, not a value this "
