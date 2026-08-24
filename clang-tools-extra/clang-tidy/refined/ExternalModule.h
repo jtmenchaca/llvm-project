@@ -138,6 +138,37 @@ bool isExternalFunctionCall(const clang::FunctionDecl *Callee,
 /// same guard-narrowing GuardedIndex.cpp/GuardedDivide.cpp already
 /// apply at their own sites) — an unguarded read of the parameter's
 /// full declared-type window was this unit's own earlier bug.
+///
+/// A recognized-external call whose declared return owes NO window
+/// question at all is never named at rung 1, regardless of whether a
+/// manifest exists: a `void` return has no consumer position asking
+/// anything of the call's result; an UNCONSTRAINED double/float
+/// return's own "whole image" (the NaN/+-infinity-admitting binary64
+/// domain) is a fully-known declared fact with no FINITE window to
+/// enclose; and a raw POINTER return's own declared grade
+/// ({null} ∪ {non-null}, A11.seed.boundary's own claim) is a
+/// NULLABILITY fact NullDereference.cpp already derives structurally
+/// at each dereference site, needing no recorded window from this
+/// ladder at all — bodilessReturnOwesNoWindow (ExternalModule.cpp)
+/// states all three cases; a Validator-wrapped float return is
+/// excluded from this (it is a narrower declared set
+/// DeclaredJudgment.cpp's own ladder reads instead).
+///
+/// A LambdaExpr argument at a std::function-typed parameter position
+/// (register_slot's own `std::function<void(int32_t)> handler`
+/// callback shape) is a callback registration — the lambda's own
+/// body is walked with this SAME ext.1–ext.3 ladder (an external call
+/// NESTED inside a callback is named the same way a top-level one is)
+/// via walkCallbackArgument (ExternalModule.cpp), which routes around
+/// a measured clang RecursiveASTVisitor gap: TraverseLambdaExpr does
+/// not descend into a lambda's own body by default, so no unit's
+/// ordinary TU/function walk — this one included, absent this
+/// explicit re-entry — ever reaches a construct written inside a
+/// lambda passed as a callback. Judging a NON-CALL construction site
+/// inside that same lambda body (a declared-refinement assignment,
+/// e.g.) is DeclaredJudgment.cpp's own construct and needs the
+/// identical fix applied to its own walk; this unit does not attempt
+/// it.
 void checkExternalCalls(
     const clang::FunctionDecl *Function, llvm::StringRef ProjectRoot,
     llvm::StringRef EntryDirectory, KernelSeam *Seam,

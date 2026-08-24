@@ -7,8 +7,11 @@
 //===----------------------------------------------------------------------===//
 
 #include "LanguageSurface.h"
+#include "CallResultWindow.h"
+#include "WindowNarrowing.h"
 #include "clang/Basic/SourceManager.h"
 #include "clang/AST/ASTConcept.h"
+#include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/DeclCXX.h"
 #include "clang/AST/DeclTemplate.h"
@@ -82,10 +85,11 @@ namespace {
 class TemplateInstantiationCallCollector
     : public clang::RecursiveASTVisitor<TemplateInstantiationCallCollector> {
 public:
-  explicit TemplateInstantiationCallCollector(
+  TemplateInstantiationCallCollector(
+      clang::ASTContext &Context, const clang::CompoundStmt *CallerBody,
       const std::function<void(clang::SourceLocation, llvm::StringRef)>
           &Report)
-      : Report(Report) {}
+      : Context(Context), CallerBody(CallerBody), Report(Report) {}
 
   /// A CompoundStmt's own top-level statement list is where a
   /// discarded-value expression statement lives — each child statement
@@ -171,6 +175,32 @@ public:
         (Pattern ? Pattern : Callee)->getLocation();
     if (PatternLoc.isInvalid() || SM.isInSystemHeader(PatternLoc))
       return true;
+    // CallResultWindow.h's own isJudgeableCallee sort gate, restated here
+    // (that reader is anonymous-namespace-local to CallResultWindow.cpp,
+    // not exported): a callee whose INSTANTIATED return type is not a
+    // fixed-width signed integer (the A6.* std::istream& parse-stand-in
+    // chain, e.g.) is never a construct any refined/ unit asks a window
+    // of at all — no diagnostic is owed from THIS axis either, the same
+    // "not this unit's construct" floor CallResultWindow.cpp's own gate
+    // states, restated for the instantiated (not the dependent) return
+    // type. A void/reference/class-typed instantiation stays silent
+    // here; it is not thereby determined, only correctly outside every
+    // refined/ unit's own recognized shapes.
+    if (!signedIntegerWindow(Context, Callee->getReturnType()).has_value())
+      return true;
+    // The instantiated callee's own body may already be the single-
+    // return, parameter/literal-only shape CallResultWindow.h's own
+    // callResultWindowOf reads (FunctionDecl::getDirectCallee() for a
+    // template call resolves to the INSTANTIATION, whose parameter types
+    // are already substituted to the concrete sort — `identity<int32_t>`
+    // has a concrete int32_t parameter, not the dependent type T) — when
+    // it succeeds, another refined/ unit (DeclaredJudgment.cpp's own
+    // construction-site ladder, which calls the SAME exported reader) is
+    // already reading this exact call's window, so this axis owes no
+    // separate diagnostic; only a call callResultWindowOf itself cannot
+    // summarize keeps its named remainder here.
+    if (callResultWindowOf(Context, Call, CallerBody).has_value())
+      return true;
     Report(Call->getBeginLoc(),
            "undetermined: template-instantiation-not-read (the call's own "
            "result flows to a sink, but the template body's own "
@@ -180,6 +210,8 @@ public:
   }
 
 private:
+  clang::ASTContext &Context;
+  const clang::CompoundStmt *CallerBody;
   const std::function<void(clang::SourceLocation, llvm::StringRef)> &Report;
   unsigned ConsumingDepth = 0;
 };
@@ -193,7 +225,17 @@ void checkTemplateInstantiationCalls(
   if (!Function->hasBody())
     return;
 
-  TemplateInstantiationCallCollector Collector(Report);
+  // Threaded through to callResultWindowOf so a LOCAL-VARIABLE argument
+  // (a straight-line local WindowNarrowing.h's own localVarWindowAtUse
+  // can read) resolves the same way it would for CallResultWindow.cpp's
+  // own collector — CallerBody may be null (a non-CompoundStmt body),
+  // which callResultWindowOf itself already declines a local-variable
+  // argument under, the same "no caller body to read a local's window
+  // in" floor that reader's own doc states.
+  const auto *CallerBody =
+      clang::dyn_cast<clang::CompoundStmt>(Function->getBody());
+  TemplateInstantiationCallCollector Collector(Function->getASTContext(),
+                                               CallerBody, Report);
   Collector.TraverseStmt(Function->getBody());
 }
 

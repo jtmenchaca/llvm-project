@@ -48,7 +48,24 @@
 // arrays, and address-taken locals are undetermined-and-named per
 // construct rather than read — this unit's floor is the same scalar/
 // pointer, no-aliasing cut LocalEscape.cpp and UseAfterMove.cpp both
-// take for their own first units.
+// take for their own first units. An array local passed to
+// std::to_chars as its own [first, last) output range is read as
+// WRITTEN, never read, per [charconv.to.chars]'s own "successively
+// filling the range" contract — the one named exception to the
+// array construct's otherwise-declined status.
+//
+// Three admissions discharge a read that would otherwise fire or
+// decline:
+//   - a boolean flag proven to read true only on a path where Var was
+//     also assigned (one earlier single-level if whose THEN branch
+//     assigns both) admits every read inside a LATER `if (flag)`
+//     guard's own THEN branch — the flag IS the initialization state
+//     made a value, the same reading std::optional's has_value() gets.
+//   - a call passing Var BY REFERENCE to a callee (defined in this
+//     translation unit) whose own body writes that parameter before
+//     any read of it is Var's own initializing write — the callee
+//     genuinely writes Var's storage before it could read the
+//     caller's indeterminate value.
 //
 //===----------------------------------------------------------------------===//
 

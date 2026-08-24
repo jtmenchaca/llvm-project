@@ -40,11 +40,24 @@
 // consumed expression), not a call written as its own discarded-value
 // statement ([expr.context]'s own rule — `identity(5);` alone throws
 // the result away, so no window claim was ever at stake there).
-// checkTemplateInstantiationCalls reads exactly this: every CallExpr
-// whose direct callee is a template instantiation
-// (FunctionDecl::isTemplateInstantiation()) AND whose own result is
-// consumed reports "undetermined: template-instantiation-not-read" AT
-// THE CALL, never at the template's own declaration.
+// checkTemplateInstantiationCalls reads exactly this, AT THE CALL, never
+// at the template's own declaration — but a consumed call to a template
+// instantiation is not thereby undetermined outright: Call->getDirectCallee()
+// for a template call resolves to the INSTANTIATION, whose parameter and
+// return types are already substituted to a concrete sort, so a callee
+// whose instantiated body is CallResultWindow.h's own recognized single-
+// return shape (`template<class T> T identity(T x) { return x; }`
+// instantiated at a concrete integer T, e.g.) is already read by that
+// unit's own exported callResultWindowOf — the SAME reader
+// DeclaredJudgment.cpp's own construction-site ladder calls for the
+// identical call. checkTemplateInstantiationCalls tries that reader (and,
+// before it, the same fixed-width-signed-integer return-type gate
+// CallResultWindow.cpp's own isJudgeableCallee applies, so a non-integer-
+// returning instantiation — the A6.* std::istream& parse-stand-in chain,
+// e.g. — is never even asked) FIRST, and reports "undetermined:
+// template-instantiation-not-read" only for the remainder: a consumed
+// call to an integer-returning instantiation whose own body
+// callResultWindowOf cannot summarize.
 //
 // A `constexpr`/`consteval` function's body, by contrast, IS a
 // concrete function (no template parameters) — recognizing the
@@ -93,14 +106,30 @@ void checkLanguageSurface(
 /// AND whose own result is CONSUMED (flows to a sink — a VarDecl
 /// initializer, a return, or a sub-expression of a larger consumed
 /// expression) rather than written as its own discarded-value
-/// statement. Loc is the call's own getBeginLoc(). Message is
-/// "undetermined: template-instantiation-not-read (the call's own
-/// result flows to a sink, but the template body's own parameter
-/// types are template type parameters, not a concrete sort any other
-/// unit can read)". A call whose result is discarded (`identity(5);`
-/// alone, per [expr.context]'s own discarded-value-expression rule) is
-/// not reported at all — no value was ever asked for, so no remainder
-/// is owed.
+/// statement, PROVIDED this axis is the true remainder for that call.
+/// Loc is the call's own getBeginLoc(). Message is "undetermined:
+/// template-instantiation-not-read (the call's own result flows to a
+/// sink, but the template body's own parameter types are template type
+/// parameters, not a concrete sort any other unit can read)". A call
+/// whose result is discarded (`identity(5);` alone, per [expr.context]'s
+/// own discarded-value-expression rule) is not reported at all — no
+/// value was ever asked for, so no remainder is owed. Two further
+/// silences, both checked before Report: (1) the callee's INSTANTIATED
+/// return type (Call->getDirectCallee() resolves to the instantiation,
+/// whose parameter/return types are already substituted to a concrete
+/// sort) is read against the same fixed-width-signed-integer gate
+/// CallResultWindow.cpp's own isJudgeableCallee applies — a callee
+/// returning anything else (void, a reference, a class type — the A6.*
+/// std::istream& parse-stand-in chain, e.g.) is never a construct any
+/// refined/ unit asks a window of, so no diagnostic is owed from this
+/// axis either; (2) CallResultWindow.h's own exported callResultWindowOf
+/// is tried directly on Call — an instantiated single-return,
+/// parameter/literal-only body (`template<class T> T identity(T x) {
+/// return x; }` instantiated at a concrete integer T, e.g.) is already
+/// read by that reader (the SAME one DeclaredJudgment.cpp's own
+/// construction-site ladder calls), so this axis reports nothing when it
+/// succeeds — only a call whose instantiated body callResultWindowOf
+/// itself cannot summarize keeps this axis's own named remainder.
 void checkTemplateInstantiationCalls(
     const clang::FunctionDecl *Function,
     const std::function<void(clang::SourceLocation, llvm::StringRef)>

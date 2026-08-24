@@ -41,6 +41,17 @@
 // attempted, per the finding's own "mirror the nearest existing shape,
 // do not invent structure" discipline (UseAfterMove.cpp's own comment).
 //
+// A second, separate construct this unit also reads: the BLOCK-SCOPE
+// escape. An outer-scope pointer/reference local assigned
+// `&innerLocal`/`innerLocal` inside a nested block, where innerLocal is
+// itself declared in that same nested block, and then read (dereferenced
+// or member-accessed) after the block closes — `int *p; { int x = 7; p =
+// &x; } return *p;`. [basic.stc.auto] ends innerLocal's own storage at
+// the nested block's close, before the later read; this fires
+// "local-escape: <name> designates automatic storage that ended at the
+// enclosing block's close" at the read site, independent of any
+// function-return shape.
+//
 //===----------------------------------------------------------------------===//
 
 #ifndef LLVM_CLANG_TOOLS_EXTRA_REFINED_LOCALESCAPE_H

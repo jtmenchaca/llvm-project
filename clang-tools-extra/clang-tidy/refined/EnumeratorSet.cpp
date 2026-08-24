@@ -367,8 +367,10 @@ void checkEnumeratorSets(
     }
   }
 
-  // (a) enum-cast-outside-enumerator-range: kernel_member asks whether
-  // the cast's constant sits in the enumerator oneOf.
+  // (a) enum-cast-value-out-of-range: kernel_member asks whether the
+  // cast's constant sits in the enumerator oneOf. A confirmed non-member
+  // is a decided defect (see the Report call below); only a missing or
+  // unresponsive seam stays "undetermined:".
   for (const CastFound &Found : Collector.Casts) {
     std::vector<Enumerator> Enumerators = declaredEnumerators(*Found.Enum);
     // An enumeration declaring NO enumerators (std::byte, [cstddef.syn]:
@@ -405,9 +407,23 @@ void checkEnumeratorSets(
     if (Answer->find(R"("member":true)") != std::string::npos)
       continue; // The constant matches a declared enumerator — silent.
 
+    // A kernel-CONFIRMED non-member is a decided defect, not an open
+    // question — both the cast's own operand (already proven a
+    // compile-time constant by EvaluateAsInt above) and the enum's own
+    // enumerator set (a closed, compile-time-known list) are known; the
+    // kernel's "member":false answer settles containment exactly the
+    // way DeclaredJudgment.cpp's own declared-refinement-value-out-of-
+    // range settles a literal outside a declared numeric window. Only
+    // the two branches above this one (no live seam; seam asked and
+    // returned nothing) are genuinely undetermined premises — this
+    // branch is a resolved answer and must not carry the "undetermined:"
+    // prefix (sweep.ts's countTidyOutput classifies purely on that
+    // prefix; carrying it here made a decided fact permanently
+    // unmarkable, since an undetermined can never be designated).
     Report(Loc,
-           "undetermined: enum-cast-outside-enumerator-range (the kernel "
-           "confirmed the cast's value matches no declared enumerator)");
+           "enum-cast-value-out-of-range: " + std::to_string(Found.Value) +
+               " is not a member of " + Found.Enum->getNameAsString() +
+               "'s declared enumerator set");
   }
 
   // (b) missing-enumerator-arm: fully decidable from the EnumDecl's own

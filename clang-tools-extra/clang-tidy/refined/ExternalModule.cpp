@@ -42,15 +42,37 @@
 // lane's scope) to consume the returned Case the same way FactExport's
 // own return.cases is consumed by the Python side today.
 //
+// BEFORE RUNG 1's PLAIN DECLINE, two shapes are read off the recognized
+// call itself and never reach "unmodeled" naming at all:
+//
+//   A void return, or an UNCONSTRAINED double/float return (no
+//   rfl::Validator wrapper), owes no window question — see
+//   bodilessReturnOwesNoWindow, below. Both are fully-known declared
+//   facts (the type IS the whole image, the same reading
+//   bodilessDeclaredReturnWindow already gives an integer return); a
+//   void call has no consumer to withhold a window from, and an
+//   unconstrained float's own "whole image" (the NaN/+-infinity-
+//   admitting binary64 domain) has no FINITE window to record.
+//
+//   A LambdaExpr argument at a std::function-typed parameter (the
+//   callback-registration shape, register_slot's own fixture) has its
+//   own body re-walked with this SAME three-rung ladder — see
+//   walkCallbackArgument, below, and its own doc comment for the
+//   measured clang RecursiveASTVisitor gap (TraverseLambdaExpr does
+//   not descend into a lambda body by default) this routes around.
+//
 //===----------------------------------------------------------------------===//
 
 #include "ExternalModule.h"
 #include "CallResultWindow.h"
 #include "DeclNames.h"
+#include "DeclaredRefinement.h"
+#include "FloatPremise.h"
 #include "KernelSeam.h"
 #include "WindowNarrowing.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
+#include "clang/AST/DeclTemplate.h"
 #include "clang/AST/Expr.h"
 #include "clang/AST/ExprCXX.h"
 #include "clang/AST/RecursiveASTVisitor.h"
@@ -412,56 +434,150 @@ argumentCrossingFits(clang::ASTContext &Context,
   return Answer->find(R"("subset":true)") != std::string::npos;
 }
 
-} // namespace
+/// True when Callee's declared return type owes NO window question at
+/// all — a `void` return (no consumer position exists for a call this
+/// checker never asks anything about the result of), an UNCONSTRAINED
+/// double/float return carrying no rfl::Validator wrapper
+/// (isBinaryFloatType accepts it, readDeclaredValidator on the return
+/// type does not — a declared-refinement-typed float return is a
+/// narrower construct DeclaredJudgment.cpp's own ladder reads, left
+/// untouched here), or a raw POINTER return (isPointerType). A plain
+/// double/float return's own "whole image" is the NaN/+-infinity-
+/// admitting binary64 domain — the exact same "declared grade: the
+/// type is the whole image" reading bodilessDeclaredReturnWindow
+/// already states for a fixed-width signed integer return, restated
+/// for the one other scalar sort this checker recognizes but has no
+/// FINITE window to enclose (FloatWindow's own invariant is both
+/// endpoints finite, so this domain is never RECORDED as one — there
+/// is simply no bounded fact to name a missing manifest for, the same
+/// way a void return has none).
+///
+/// A raw pointer return's own declared-grade fact is A11.seed.boundary's
+/// own claim, stated verbatim: "a pointer from a foreign call (a C API)
+/// is {null} ∪ {non-null} by the API's documentation — declared grade."
+/// That fact is a NULLABILITY fact, not a numeric window — the pointer
+/// carries no SignedWindow/FloatWindow this ladder's own sink could
+/// ever record for it, and no consuming unit ever asks THIS ladder for
+/// one: a dereference of the pointer is NullDereference.cpp's own
+/// construct, and that unit derives the identical {null} ∪ {non-null}
+/// declared grade STRUCTURALLY, at each dereference site, off the raw
+/// AST (its own header: "a local initialized from a call result ...
+/// derives unknown-null-state," which is already the same declared-
+/// grade answer this comment states, then judged against the site's
+/// own dominating guards) — it needs no recorded fact from this file at
+/// all, external-call or otherwise. A pointer return therefore has
+/// nothing left for THIS rung to name "unmodeled": whatever the pointer
+/// crosses into, its own consumer already owns the judgment.
+///
+/// A call whose declared return type is neither void, a binary float,
+/// nor a pointer (a class type, an unsigned/bool/other integer
+/// FactExport/CallResultWindow do not model) still falls through to
+/// this rung's plain named decline — this reader answers true only for
+/// the three shapes that own no window question outright.
+bool bodilessReturnOwesNoWindow(clang::ASTContext &Context,
+                                 const clang::FunctionDecl *Callee) {
+  clang::QualType ReturnType = Callee->getReturnType();
+  if (ReturnType->isVoidType())
+    return true;
+  if (ReturnType->isPointerType())
+    return true;
+  if (!isBinaryFloatType(ReturnType))
+    return false;
+  // A Validator-wrapped float return is a narrower declared set than
+  // "the plain binary64 domain" — DeclaredJudgment.cpp's own ladder
+  // reads that construct; this reader only claims the UNWRAPPED case.
+  return !readDeclaredValidator(Context, ReturnType, Callee->getSourceRange());
+}
 
-void checkExternalCalls(
-    const clang::FunctionDecl *Function, llvm::StringRef ProjectRoot,
+/// True when Type is `std::function<Signature>` — the one callback
+/// vocabulary register_slot's own fixture states
+/// (`std::function<void(int32_t)>`), read through the SPECIALIZED
+/// TEMPLATE's own name (the same isStdOptionalRecord/isInStdNamespace
+/// pattern ForeignEdge.cpp's own libc++-safe reader already applies to
+/// std::optional, since libc++ wraps every std name in an inline
+/// namespace and a literal "std::function" string comparison would
+/// never match `std::__1::function<...>`).
+bool isStdFunctionRecord(const clang::CXXRecordDecl *Record) {
+  if (!Record)
+    return false;
+  const auto *Spec =
+      clang::dyn_cast<clang::ClassTemplateSpecializationDecl>(Record);
+  if (!Spec)
+    return false;
+  clang::ClassTemplateDecl *Template = Spec->getSpecializedTemplate();
+  return Template && Template->isInStdNamespace() &&
+         simpleName(Template) == "function";
+}
+
+/// Forward-declared: walkExternalCallsIn (below) calls this once per
+/// LambdaExpr argument it finds at a std::function-typed parameter
+/// position, and this function calls back into walkExternalCallsIn
+/// over the lambda's own body — see this function's own definition,
+/// after walkExternalCallsIn, for the full doc comment (why the walk
+/// is needed, and what it does and does not reach).
+void walkCallbackArgument(
+    clang::ASTContext &Context, llvm::StringRef ProjectRoot,
     llvm::StringRef EntryDirectory, KernelSeam *Seam,
+    const clang::Expr *Argument,
+    const std::function<void(clang::SourceLocation, llvm::StringRef)>
+        &Report);
+
+/// Collects every CallExpr alongside its own enclosing-if THEN-branch
+/// condition chain — the same ActiveConditions tracking
+/// GuardedIndex.cpp's IndexCollector / GuardedDivide.cpp's
+/// DivisionCollector use (TraverseIfStmt pushes the condition around
+/// the THEN-branch traversal only, since the ELSE-branch runs with the
+/// condition FALSE), so a call sitting inside `if (x >= 0 && x <= 100)
+/// { f(x); }` carries that guard forward to argumentCrossingFits
+/// instead of reading x's own full unguarded declared-type window.
+/// Shared between the top-level walk (walkExternalCallsIn, over
+/// Function's own body) and the lambda-argument re-entry
+/// (walkCallbackArgument, over a std::function callback's own body) —
+/// the SAME recognition applies inside a lambda body as at top level,
+/// since a call is this unit's own construct regardless of which
+/// CompoundStmt it is lexically written in.
+struct CallCollector : public clang::RecursiveASTVisitor<CallCollector> {
+  struct Found {
+    const clang::CallExpr *Call;
+    std::vector<const clang::Expr *> EnclosingConditions;
+  };
+  std::vector<Found> Calls;
+  std::vector<const clang::Expr *> ActiveConditions;
+
+  bool TraverseIfStmt(clang::IfStmt *If) {
+    if (If->getCond() && If->getThen()) {
+      ActiveConditions.push_back(If->getCond());
+      bool Continue = TraverseStmt(If->getThen());
+      ActiveConditions.pop_back();
+      if (!Continue)
+        return false;
+    }
+    if (If->getElse())
+      return TraverseStmt(If->getElse());
+    return true;
+  }
+
+  bool VisitCallExpr(clang::CallExpr *Call) {
+    Calls.push_back({Call, ActiveConditions});
+    return true;
+  }
+};
+
+/// The ext.1–ext.3 ladder over every CallExpr CallCollector finds
+/// inside Body, judged against ProjectRoot/EntryDirectory/Seam — the
+/// walk checkExternalCalls itself ran directly before this function
+/// existed, factored out so walkCallbackArgument (below) can re-run
+/// the IDENTICAL ladder over a lambda callback's own body, which
+/// Body's own top-level CallCollector traversal never reaches (see
+/// walkCallbackArgument's own doc comment on why).
+void walkExternalCallsIn(
+    clang::ASTContext &Context, const clang::CompoundStmt &Body,
+    llvm::StringRef ProjectRoot, llvm::StringRef EntryDirectory,
+    KernelSeam *Seam,
     const std::function<void(clang::SourceLocation, llvm::StringRef)>
         &Report) {
-  if (!Function->hasBody())
-    return;
-  const auto *Body = clang::dyn_cast<clang::CompoundStmt>(Function->getBody());
-  if (!Body)
-    return;
-  clang::ASTContext &Context = Function->getASTContext();
-
-  // Collects every CallExpr alongside its own enclosing-if THEN-branch
-  // condition chain — the same ActiveConditions tracking
-  // GuardedIndex.cpp's IndexCollector / GuardedDivide.cpp's
-  // DivisionCollector use (TraverseIfStmt pushes the condition around
-  // the THEN-branch traversal only, since the ELSE-branch runs with
-  // the condition FALSE), so a call sitting inside `if (x >= 0 && x <=
-  // 100) { f(x); }` carries that guard forward to argumentCrossingFits
-  // instead of reading x's own full unguarded declared-type window.
-  struct CallCollector : public clang::RecursiveASTVisitor<CallCollector> {
-    struct Found {
-      const clang::CallExpr *Call;
-      std::vector<const clang::Expr *> EnclosingConditions;
-    };
-    std::vector<Found> Calls;
-    std::vector<const clang::Expr *> ActiveConditions;
-
-    bool TraverseIfStmt(clang::IfStmt *If) {
-      if (If->getCond() && If->getThen()) {
-        ActiveConditions.push_back(If->getCond());
-        bool Continue = TraverseStmt(If->getThen());
-        ActiveConditions.pop_back();
-        if (!Continue)
-          return false;
-      }
-      if (If->getElse())
-        return TraverseStmt(If->getElse());
-      return true;
-    }
-
-    bool VisitCallExpr(clang::CallExpr *Call) {
-      Calls.push_back({Call, ActiveConditions});
-      return true;
-    }
-  };
   CallCollector Collector;
-  Collector.TraverseStmt(const_cast<clang::CompoundStmt *>(Body));
+  Collector.TraverseStmt(const_cast<clang::CompoundStmt *>(&Body));
 
   for (const CallCollector::Found &Found : Collector.Calls) {
     const clang::CallExpr *Call = Found.Call;
@@ -479,6 +595,18 @@ void checkExternalCalls(
     if (simpleName(Callee) == "unread_number" ||
         simpleName(Callee) == "unread_string")
       continue;
+    // A call whose declared return owes NO window question at all — a
+    // void return (no consumer position exists to ask a window of, so
+    // there is nothing this call's own missing manifest would leave
+    // undetermined), or an unconstrained double/float return (the
+    // type's own binary64 domain IS the whole image, the same
+    // declared-grade reading a fixed-width integer gets below, but with
+    // no FINITE window to actually RECORD — see
+    // bodilessReturnOwesNoWindow's own doc). This call is not
+    // "unmodeled"; it is a fully-known bodiless declared construct that
+    // simply has no bounded fact for a missing manifest to withhold.
+    if (bodilessReturnOwesNoWindow(Context, Callee))
+      continue;
     // A bodiless callee whose declared return type still yields a
     // usable window (CallResultWindow.h's own bodilessDeclaredReturnWindow
     // — a fixed-width signed integer carrying no rfl::Validator wrapper)
@@ -492,6 +620,26 @@ void checkExternalCalls(
     // decline below.
     if (bodilessDeclaredReturnWindow(Context, Call))
       continue;
+
+    // A LambdaExpr argument at a std::function-typed parameter position
+    // is a callback registration (register_slot's own shape) — the
+    // lambda's own body is walked with THIS SAME ladder before this
+    // call's own manifest/producer rungs run, so an external call
+    // NESTED inside the callback is named the same way a top-level one
+    // is, regardless of whether THIS call (register_slot itself) ever
+    // resolves a manifest.
+    unsigned ParamCount =
+        std::min<unsigned>(Call->getNumArgs(), Callee->getNumParams());
+    for (unsigned I = 0; I < ParamCount; ++I) {
+      if (!isStdFunctionRecord(Callee->getParamDecl(I)
+                                    ->getType()
+                                    .getCanonicalType()
+                                    ->getAsCXXRecordDecl()))
+        continue;
+      walkCallbackArgument(Context, ProjectRoot, EntryDirectory, Seam,
+                           Call->getArg(I), Report);
+    }
+
     std::string Library = libraryNameOf(Callee);
     std::optional<ParsedManifest> Manifest =
         readManifest(EntryDirectory, Library);
@@ -533,7 +681,7 @@ void checkExternalCalls(
     bool AnyArgumentEscapes = false;
     for (unsigned I = 0; I < Count; ++I) {
       std::optional<bool> Fits = argumentCrossingFits(
-          Context, *Body, Call->getArg(I), Row.Entries[I], Seam,
+          Context, Body, Call->getArg(I), Row.Entries[I], Seam,
           Found.EnclosingConditions);
       if (Fits && !*Fits) {
         AnyArgumentEscapes = true;
@@ -561,6 +709,87 @@ void checkExternalCalls(
                  QualifiedName + " (producer: " + Row.Producer + ")");
     }
   }
+}
+
+/// Walks a LambdaExpr argument passed to a `std::function<Signature>`
+/// parameter, re-entering walkExternalCallsIn over the lambda's own
+/// body — a callback registered with a framework is called BACK with
+/// the framework's declared argument sets (this file's own header doc,
+/// ext.1's "a function cannot cross a process edge" note), so an
+/// external call sitting INSIDE the lambda's own body (a nested
+/// register_slot, a nested foreign_lookup, ...) is this unit's own
+/// construct exactly the way one sitting in the enclosing function's
+/// own top-level body is, and must be recognized the same way.
+///
+/// MEASURED ROOT CAUSE this function exists to route around: clang's
+/// own RecursiveASTVisitor::TraverseLambdaExpr (RecursiveASTVisitor.h,
+/// "Walk only the visible parts of lambda expressions") does NOT
+/// descend into a lambda's own body at all unless the visitor overrides
+/// shouldVisitImplicitCode() to return true — the default walk visits
+/// only the capture list and the explicitly-written parameter TypeLocs,
+/// then stops (DEF_TRAVERSE_STMT(LambdaExpr, ...) in
+/// clang/AST/RecursiveASTVisitor.h). EVERY RecursiveASTVisitor in this
+/// checker (this file's own CallCollector included, and
+/// DeclaredJudgment.cpp's ConstructionCollector, which runs its own
+/// TU-wide TraverseDecl(TU) walk once per TU) inherits this same blind
+/// spot: a construction site written INSIDE a lambda body — the
+/// fixture's own `Person p{.age = code};` — is never visited by ANY
+/// unit's ordinary traversal, regardless of how that lambda is reached
+/// (passed to a std::function parameter, stored in a variable,
+/// immediately invoked). Explicitly calling TraverseStmt on the
+/// lambda's own body (rather than TraverseDecl/TraverseLambdaExpr,
+/// which would re-trigger the same skip) is what actually reaches it —
+/// exactly what this function does, over the lambda's own CompoundStmt
+/// body, via walkExternalCallsIn.
+///
+/// THIS FUNCTION's OWN SCOPE: recognizes the callback-registration
+/// shape and re-runs THIS FILE's own ext.1–ext.3 ladder over the
+/// lambda's body, so a nested external call is named the same way a
+/// top-level one is. JUDGING a non-call construction site inside the
+/// lambda body (Person{.age = code} against Age's declared window) is
+/// DeclaredJudgment.cpp's own construct, entirely out of this file's
+/// scope — that unit's ConstructionCollector needs the IDENTICAL
+/// explicit-TraverseStmt-into-the-lambda-body fix applied to ITS OWN
+/// walk before the fixture's own `declared-refinement-containment-
+/// refuted` sentence can fire inside a callback; this function cannot
+/// reach into that unit's own collector from here, and the gap is
+/// reported as a hook point rather than attempted.
+void walkCallbackArgument(
+    clang::ASTContext &Context, llvm::StringRef ProjectRoot,
+    llvm::StringRef EntryDirectory, KernelSeam *Seam,
+    const clang::Expr *Argument,
+    const std::function<void(clang::SourceLocation, llvm::StringRef)>
+        &Report) {
+  const auto *Lambda =
+      clang::dyn_cast<clang::LambdaExpr>(Argument->IgnoreParenImpCasts());
+  if (!Lambda)
+    return;
+  const clang::CXXMethodDecl *CallOperator = Lambda->getCallOperator();
+  if (!CallOperator || !CallOperator->hasBody())
+    return;
+  const auto *CallbackBody =
+      clang::dyn_cast<clang::CompoundStmt>(CallOperator->getBody());
+  if (!CallbackBody)
+    return;
+  walkExternalCallsIn(Context, *CallbackBody, ProjectRoot, EntryDirectory,
+                     Seam, Report);
+}
+
+} // namespace
+
+void checkExternalCalls(
+    const clang::FunctionDecl *Function, llvm::StringRef ProjectRoot,
+    llvm::StringRef EntryDirectory, KernelSeam *Seam,
+    const std::function<void(clang::SourceLocation, llvm::StringRef)>
+        &Report) {
+  if (!Function->hasBody())
+    return;
+  const auto *Body = clang::dyn_cast<clang::CompoundStmt>(Function->getBody());
+  if (!Body)
+    return;
+  clang::ASTContext &Context = Function->getASTContext();
+  walkExternalCallsIn(Context, *Body, ProjectRoot, EntryDirectory, Seam,
+                      Report);
 }
 
 } // namespace clang::tidy::refined

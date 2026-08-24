@@ -45,6 +45,65 @@ const clang::Expr *singleReturnExprOf(const clang::Stmt *Body) {
   return Return->getRetValue();
 }
 
+/// True when S is (or, for a CompoundStmt, ends in) a `throw` —
+/// [except.throw]'s own control-transfer, the same "provably transfers
+/// control out" shape DeclaredJudgment.cpp's own armStatementTerminates
+/// reads for a switch arm, restated here for a callee's own if-branch.
+bool statementIsThrow(const clang::Stmt *S) {
+  if (!S)
+    return false;
+  if (const auto *E = clang::dyn_cast<clang::Expr>(S))
+    return clang::isa<clang::CXXThrowExpr>(E->IgnoreParenImpCasts());
+  if (const auto *Compound = clang::dyn_cast<clang::CompoundStmt>(S))
+    return !Compound->body_empty() &&
+           statementIsThrow(Compound->body_back());
+  return false;
+}
+
+/// The callee's own single NON-THROWING `return <expr>;`, for a body
+/// shaped `{ if (C) { throw ...; } return <expr>; }` or the mirrored
+/// `{ if (C) { return <expr>; } throw ...; }` (A10.xfer.throwset's own
+/// `maybe_throw` row) — [except.throw]: a thrown branch never reaches
+/// its own return, so the callee's own value-producing contract is
+/// exactly the ONE remaining return, argued the identical way
+/// singleReturnExprOf's own single-statement body is (this reader is
+/// this unit's own second, narrower "exactly one value-producing exit"
+/// shape, tried only once singleReturnExprOf itself declines — a body
+/// with more than these two top-level statements, or whose if-branch
+/// is not provably a throw on one side and a plain fall-through
+/// return on the other, is not this shape). std::nullopt for any other
+/// two-statement body.
+const clang::Expr *nonThrowingSingleReturnExprOf(const clang::Stmt *Body) {
+  const auto *Compound = clang::dyn_cast<clang::CompoundStmt>(Body);
+  if (!Compound || Compound->size() != 2)
+    return nullptr;
+  const clang::Stmt *First = *Compound->body_begin();
+  const clang::Stmt *Second = *(Compound->body_begin() + 1);
+  const auto *If = clang::dyn_cast<clang::IfStmt>(First);
+  const auto *TrailingReturn = clang::dyn_cast<clang::ReturnStmt>(Second);
+  if (If && TrailingReturn && !If->getElse() &&
+      statementIsThrow(If->getThen()))
+    return TrailingReturn->getRetValue();
+  // The mirrored order: `if (C) { return <expr>; } throw ...;` — the
+  // THEN-branch is the value-producing exit, the trailing statement is
+  // the throw.
+  const auto *LeadingReturnIf = clang::dyn_cast<clang::IfStmt>(First);
+  if (LeadingReturnIf && !LeadingReturnIf->getElse() && statementIsThrow(Second)) {
+    if (const auto *ThenReturn =
+            clang::dyn_cast<clang::ReturnStmt>(LeadingReturnIf->getThen()))
+      return ThenReturn->getRetValue();
+    if (const auto *ThenCompound =
+            clang::dyn_cast<clang::CompoundStmt>(LeadingReturnIf->getThen())) {
+      if (ThenCompound->size() == 1) {
+        if (const auto *Only =
+                clang::dyn_cast<clang::ReturnStmt>(*ThenCompound->body_begin()))
+          return Only->getRetValue();
+      }
+    }
+  }
+  return nullptr;
+}
+
 /// Every ReturnStmt in Callee's own body, collected in source order —
 /// the MULTI-return summarization floor (singleReturnExprOf's own
 /// sibling, for a callee whose body is a guarded if with more than one
@@ -395,15 +454,26 @@ std::optional<SignedWindow> callResultWindowThroughCallee(
   if (!Callee || !Callee->hasBody())
     return std::nullopt;
   const clang::Expr *ReturnExpr = singleReturnExprOf(Callee->getBody());
+  if (!ReturnExpr)
+    // A callee whose body is exactly one guard plus one throw plus one
+    // trailing return (A10.xfer.throwset's own `maybe_throw`,
+    // [except.throw]: the thrown branch contributes nothing to the
+    // returned value) still has exactly ONE value-producing exit, so
+    // THIS call site's own argument windows substitute into it the
+    // identical way the plain single-return shape above does — tried
+    // before falling to multiReturnWindowOf's own argument-INDEPENDENT
+    // hull, since a throw/return body still has a single expression
+    // tree to substitute into, unlike a genuine multi-return callee.
+    ReturnExpr = nonThrowingSingleReturnExprOf(Callee->getBody());
   if (!ReturnExpr) {
-    // A callee whose body is not the single-return shape above (a
-    // guarded if with more than one top-level return, e.g. `if (x >=
-    // 0 && x <= 150) { return x; } return 0;`) still owes a window —
-    // Callee's OWN hull over every one of its own returns
-    // (multiReturnWindowOf), read under each return's own dominating
-    // guard and independent of THIS call's own argument (there is no
-    // single expression left to substitute a call-site argument into
-    // once more than one return exists).
+    // A callee whose body is not either single-value-producing-exit
+    // shape above (a guarded if with more than one top-level return,
+    // e.g. `if (x >= 0 && x <= 150) { return x; } return 0;`) still
+    // owes a window — Callee's OWN hull over every one of its own
+    // returns (multiReturnWindowOf), read under each return's own
+    // dominating guard and independent of THIS call's own argument
+    // (there is no single expression left to substitute a call-site
+    // argument into once more than one return exists).
     return multiReturnWindowOf(Context, Callee);
   }
   std::unordered_map<const clang::ParmVarDecl *, SignedWindow> Args;

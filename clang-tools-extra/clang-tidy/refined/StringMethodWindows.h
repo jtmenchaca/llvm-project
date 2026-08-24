@@ -8,10 +8,13 @@
 //
 // cpp-pins.md string.2's twin: std::string method surfaces that derive a
 // window or an exact value WITHOUT a kernel ask, extending
-// StringIndexBounds.cpp's own length/element axis (`.size()`, `s[i]`,
-// `s.at(i)`) to two more [string.classes] members read on a
-// literal-initialized receiver — `substr` and the six `find`-family
-// members ([string.find]).
+// StringIndexBounds.cpp's own length/element axis (`s[i]`, `s.at(i)`) to
+// three more [string.classes] members: `substr`, the six `find`-family
+// members ([string.find]), and `.size()` itself ([string.capacity]) —
+// StringIndexBounds.cpp reads `.size()` only as an INDEX's own bound
+// (whether `i < s.size()` proves an access in-range); this file reads
+// `.size()`'s own RESULT as a value flowing elsewhere (str.1's numeric
+// axis, e.g. `int32_t n = s.size();`), the twin question.
 //
 //   - `substr(pos, n)` on a literal-initialized receiver, with a
 //     compile-time-constant `pos`: [string.substr]'s own \effects clause
@@ -82,11 +85,14 @@
 #ifndef LLVM_CLANG_TOOLS_EXTRA_REFINED_STRINGMETHODWINDOWS_H
 #define LLVM_CLANG_TOOLS_EXTRA_REFINED_STRINGMETHODWINDOWS_H
 
+#include "WindowNarrowing.h"
 #include "clang/Basic/SourceLocation.h"
 #include "llvm/ADT/StringRef.h"
 #include <functional>
+#include <optional>
 
 namespace clang {
+class CXXMemberCallExpr;
 class FunctionDecl;
 } // namespace clang
 
@@ -147,6 +153,59 @@ void checkToupperTolowerPremise(
     const clang::FunctionDecl *Function,
     const std::function<void(clang::SourceLocation, llvm::StringRef)>
         &Report);
+
+/// The derivation half of this file's `.size()`/find-family axis, exported
+/// for WindowNarrowing.cpp's own assignedValueWindow (the same seam
+/// ChronoDurationWindow.h's chronoDurationCountWindow already plugs into
+/// for `.count()`, per that header's own KNOWN REMAINDER note — this is
+/// the SAME gap, one call shape over: assignedValueWindow's `.size()` arm
+/// reads literalInitElementCount, which peels a `CXXConstructExpr` down to
+/// an InitListExpr/CXXStdInitializerListExpr and never terminates on a
+/// bare StringLiteral, so `std::string s = "AA"; s.size()` is not read as
+/// {2} the way `std::vector<int> v{1,2}; v.size()` already is — and
+/// assignedValueWindow has no arm AT ALL for find/rfind/find_first_of/
+/// find_last_of/find_first_not_of/find_last_not_of, so a call through
+/// EITHER method family on a std::string falls all the way through to
+/// "declared-refinement-judgment-not-attempted", never reaching the
+/// [0, size_type_max) / exact-literal reading this file's own
+/// checkStringMethodWindows already computes for Hover alone).
+///
+/// Call is the `.size()`/find-family CXXMemberCallExpr itself (the same
+/// node checkStringMethodWindows's own StringMethodCollector visits) —
+/// its own receiver/argument sub-expressions carry everything this
+/// reader needs (literalInitializer peels the receiver's OWN
+/// declaration, not a caller-supplied Body), the same self-contained
+/// shape checkStringMethodWindows's own StringMethodCollector already
+/// reads with no separate Body parameter either.
+///
+/// Returns:
+///  - `.size()` on a receiver literalInitializer resolves to a
+///    StringLiteral: the EXACT singleton [Length, Length]
+///    ([string.capacity]: size() returns the character count exactly).
+///  - `.size()` on any other std::string receiver (a parameter, a
+///    non-literal local, an lvalue field): the unbounded non-negative
+///    window [0, INT64_MAX] (size_type is unsigned; [string.capacity]
+///    gives no other bound absent a known receiver).
+///  - a find-family call whose receiver, needle, and pos (this file's own
+///    literalNeedleText/constantSizeArg shapes) are ALL literal: the
+///    EXACT singleton this file's own findResult computes, or {-1, -1}
+///    for a literal, provably-absent needle (std::string::npos folded
+///    into this signed window's own -1 sentinel, mirroring
+///    checkStringMethodWindows's own recordRefinedWindow call for the
+///    same not-found case).
+///  - a find-family call on any other receiver/needle/pos shape: the
+///    unbounded window [-1, INT64_MAX] (every result is either a
+///    non-negative position or the npos sentinel folded to -1; no
+///    tighter bound is provable without full literal operands).
+///  - any other CXXMemberCallExpr (not std::basic_string<char>, or not
+///    one of these seven method names): std::nullopt, the silent decline
+///    every derivation export in this directory takes for a shape outside
+///    its own recognized scope (WindowNarrowing.cpp's own caller reports
+///    its own "not one of the shapes this reads" sentence — naming stays
+///    with the CONSUMING unit, not this derivation, the same posture
+///    chronoDurationCountWindow's own header doc states).
+std::optional<SignedWindow>
+stringMethodResultWindow(const clang::CXXMemberCallExpr *Call);
 
 } // namespace clang::tidy::refined
 

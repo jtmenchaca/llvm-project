@@ -41,13 +41,23 @@ const char *const IsoDateSource =
 const char *const IsoTimeSource =
     R"((?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?)";
 
-/// The three [time.format.spec] conversion forms this unit reads, each
+/// The four [time.format.spec] conversion forms this unit reads, each
 /// as EXACTLY the full contents of a std::format literal format string
 /// (never embedded in surrounding text — a composed format like
 /// "Date: {:%F}" is outside this unit's recognized shape, the same
 /// "declines rather than approximates" posture StringSets.cpp's own
-/// pattern reader takes for an unsupported regex construct).
-enum class ConversionForm { F, T, FT };
+/// pattern reader takes for an unsupported regex construct). FTZ is
+/// %FT%T followed by a LITERAL 'Z' character (never the %Z conversion
+/// specifier, which formats a zone ABBREVIATION and is not what this
+/// form spells) — every character in a chrono-format-spec outside a
+/// %-escape passes through to the result unchanged (time.tex:10574-
+/// 10593's own "does not contain time zone ... information" / "%Z ...
+/// will format this information" pairing states %Z's role explicitly,
+/// and is not the trailing 'Z' this form reads), so a trailing literal
+/// 'Z' is the well-known ISO-8601 "Zulu" UTC-designator suffix on a
+/// seconds-precision instant with no zone information to format at
+/// all — fully decidable the same way %F/%T/%FT%T already are.
+enum class ConversionForm { F, T, FT, FTZ };
 
 std::optional<ConversionForm> recognizedFormatSpec(llvm::StringRef Fmt) {
   if (Fmt == "{:%F}")
@@ -56,6 +66,8 @@ std::optional<ConversionForm> recognizedFormatSpec(llvm::StringRef Fmt) {
     return ConversionForm::T;
   if (Fmt == "{:%FT%T}")
     return ConversionForm::FT;
+  if (Fmt == "{:%FT%TZ}")
+    return ConversionForm::FTZ;
   return std::nullopt;
 }
 
@@ -63,7 +75,7 @@ std::optional<ConversionForm> recognizedFormatSpec(llvm::StringRef Fmt) {
 /// input, never a wire literal -- this unit records the SOURCE text in
 /// RefinedWindow's own Sort field, per this file's own header doc) and
 /// the exact result length [time.format.spec]'s own fixed-width
-/// conversion specifiers make singleton, for each of the three
+/// conversion specifiers make singleton, for each of the four
 /// recognized forms.
 struct GrammarFact {
   std::string PatternSource;
@@ -93,6 +105,13 @@ GrammarFact grammarFactFor(ConversionForm Form) {
     // reads a SECONDS value with no UTC-offset/zone specifier in the
     // recognized format string, so no Z suffix is stated).
     return {std::string(IsoDateSource) + "T" + IsoTimeSource, 19};
+  case ConversionForm::FTZ:
+    // %FT%TZ: FT's own 19 bytes plus the trailing LITERAL 'Z' -- 20
+    // bytes, the same "datetime" pattern iso_datetime_window.go compiles
+    // WITH its trailing (?:Z) kept (this form states the Zulu/UTC
+    // designator explicitly in the format string itself, so the
+    // compiled grammar's own Z suffix applies here, unlike FT above).
+    return {std::string(IsoDateSource) + "T" + IsoTimeSource + "Z", 20};
   }
   return {};
 }
@@ -203,22 +222,37 @@ bool isInStdChronoNamespace(const clang::CXXRecordDecl *Record) {
 }
 
 /// Whether Arg's own static type is `std::chrono::sys_days`
-/// (`time_point<system_clock, days>`) or a `sys_time<Duration>` whose
-/// Duration is exactly `std::chrono::seconds` -- read off the
-/// CANONICAL RecordType's own template arguments (sys_time/sys_days are
-/// alias templates, Time_point.hpp's own `template<class Duration> using
-/// sys_time = time_point<system_clock, Duration>`; the canonical type
-/// resolves straight through the alias to the underlying
+/// (`time_point<system_clock, days>`), a `sys_time<Duration>` whose
+/// Duration is exactly `std::chrono::seconds`, or `std::chrono::
+/// year_month_day` itself -- read off the CANONICAL RecordType's own
+/// template arguments for the two time_point cases (sys_time/sys_days
+/// are alias templates, Time_point.hpp's own `template<class Duration>
+/// using sys_time = time_point<system_clock, Duration>`; the canonical
+/// type resolves straight through the alias to the underlying
 /// ClassTemplateSpecializationDecl, the same resolution
 /// asClassTemplateSpecialization takes in DeclaredRefinement.cpp for a
 /// different template family), never the as-written spelling.
-enum class ArgumentGranularity { Days, Seconds, Other };
+/// year_month_day is not a template specialization at all -- a plain
+/// CXXRecordDecl in std::chrono -- so it is read by name directly,
+/// BEFORE the time_point specialization gate below (a
+/// ClassTemplateSpecializationDecl dyn_cast on it would simply fail
+/// and fall through, but checking the plain-class shape first keeps
+/// the two recognized shapes from interleaving).
+enum class ArgumentGranularity { Days, Seconds, CalendarDate, Other };
 
 ArgumentGranularity argumentGranularity(clang::QualType ArgType) {
   clang::QualType Canonical = ArgType.getCanonicalType();
   const auto *Record = Canonical->getAsCXXRecordDecl();
   if (!Record)
     return ArgumentGranularity::Other;
+  // `std::chrono::year_month_day` passed to `%F`: [time.cal.ymd]'s own
+  // operator<< (time.tex:6758-6774) states its \effects AS
+  // `format("{:%F}", ymd)` directly -- the standard's own canonical
+  // %F/year_month_day pairing, read here by record name since
+  // year_month_day carries no template arguments to classify by.
+  if (!clang::isa<clang::ClassTemplateSpecializationDecl>(Record) &&
+      Record->getName() == "year_month_day" && isInStdChronoNamespace(Record))
+    return ArgumentGranularity::CalendarDate;
   const auto *Specialization =
       clang::dyn_cast<clang::ClassTemplateSpecializationDecl>(Record);
   if (!Specialization || Record->getName() != "time_point" ||
@@ -272,6 +306,41 @@ ArgumentGranularity argumentGranularity(clang::QualType ArgType) {
   return ArgumentGranularity::Other;
 }
 
+/// True when ArgType's own canonical record sits directly inside
+/// std::chrono -- this unit's own SCOPE gate, distinct from
+/// argumentGranularity's own FORM-fitting question (a chrono type this
+/// unit does not model any form for, e.g. a bare `duration` passed to a
+/// non-chrono std::format call, is still IN SCOPE and correctly reaches
+/// iso-format-argument-type-not-modeled; a std::string/int/etc. is OUT
+/// OF SCOPE entirely and must not be reported on at all -- this helper
+/// answers exactly that boundary). Reuses isInStdChronoNamespace's own
+/// DeclContext walk (the same "chrono is a plain namespace whose own
+/// isInStdNamespace() is false at chrono itself" fact that function's
+/// own doc comment already measures), applied to whatever record
+/// ArgType's canonical type resolves to -- a plain class (year_month_day)
+/// or a ClassTemplateSpecializationDecl (time_point, duration) both
+/// have a CXXRecordDecl either way, so no specialization-vs-plain-class
+/// branch is needed here the way argumentGranularity's own two-shape
+/// read requires.
+bool isChronoTypedArgument(clang::QualType ArgType) {
+  const clang::CXXRecordDecl *Record =
+      ArgType.getCanonicalType()->getAsCXXRecordDecl();
+  return isInStdChronoNamespace(Record);
+}
+
+/// True when Fmt contains at least one `%` -- a chrono-format-spec's
+/// own conversion-spec grammar ([time.format.spec], time.tex:10493-
+/// 10507: `conversion-spec ::= '%' [modifier] type`) is the ONLY way a
+/// chrono value's own fields reach the output; a format string with no
+/// `%` at all (`"{:0>4}"`'s own fill-and-align spec, `"{}-{}"`'s bare
+/// replacement fields -- [format.string.std]'s OWN grammar, not
+/// [time.format.spec]'s) can never be one of this unit's four
+/// recognized forms and is a plain std::format call this unit has
+/// nothing to say about, not a decline.
+bool containsConversionSpecifier(llvm::StringRef Fmt) {
+  return Fmt.contains('%');
+}
+
 struct FormatCallFound {
   const clang::CallExpr *Call;
   std::string FormatText;
@@ -288,6 +357,17 @@ public:
       return true;
     std::optional<std::string> Fmt = literalFormatText(Call->getArg(0));
     if (!Fmt)
+      return true;
+    // The scope gate: a std::format call with no %-conversion specifier
+    // at all, OR whose value argument is not a std::chrono type, is not
+    // this unit's concern -- plain string/numeric formatting reports
+    // nothing here (StringSets.cpp's own Pattern/Size sink is the one
+    // that judges those rows, through DeclaredJudgment, and already
+    // runs independently of this unit). Skipping here is scope
+    // silence, never a hidden undetermined: the call is simply never
+    // recognized as std::format-for-chrono in the first place.
+    if (!containsConversionSpecifier(*Fmt) ||
+        !isChronoTypedArgument(Call->getArg(1)->getType()))
       return true;
     Found.push_back({Call, *Fmt, Call->getArg(1)->getType()});
     return true;
@@ -315,20 +395,35 @@ void checkIsoDatetimeOutput(
     if (!Form) {
       Report(Loc, "undetermined: iso-format-spec-not-modeled (the format "
                    "string is not exactly one of \"{:%F}\", \"{:%T}\", "
-                   "\"{:%FT%T}\")");
+                   "\"{:%FT%T}\", \"{:%FT%TZ}\")");
       continue;
     }
 
     ArgumentGranularity Granularity = argumentGranularity(Found.ArgumentType);
+    // %T/%FT%T/%FT%TZ's own "time of day" reading (time.tex:10598-10601:
+    // "if a flag refers to a 'time of day' ... then a specialization of
+    // duration is interpreted as the time of day elapsed since
+    // midnight") is defined for EVERY precision, not just seconds -- a
+    // sys_days argument's own time-of-day is always exactly midnight
+    // ("00:00:00"), which IsoTimeSource's own grammar already matches,
+    // so Days satisfies %T-family forms the same way Seconds does; only
+    // %F itself is restricted to the two calendar-shaped granularities
+    // (sys_days, year_month_day) that carry no time-of-day component at
+    // all to mis-state.
     bool ArgumentFits =
-        (*Form == ConversionForm::F && Granularity == ArgumentGranularity::Days) ||
-        ((*Form == ConversionForm::T || *Form == ConversionForm::FT) &&
-         Granularity == ArgumentGranularity::Seconds);
+        (*Form == ConversionForm::F &&
+         (Granularity == ArgumentGranularity::Days ||
+          Granularity == ArgumentGranularity::CalendarDate)) ||
+        ((*Form == ConversionForm::T || *Form == ConversionForm::FT ||
+          *Form == ConversionForm::FTZ) &&
+         (Granularity == ArgumentGranularity::Seconds ||
+          Granularity == ArgumentGranularity::Days));
     if (!ArgumentFits) {
       Report(Loc, "undetermined: iso-format-argument-type-not-modeled (the "
                    "chrono argument's own duration granularity is not the "
-                   "one this format specifier requires -- sys_days for "
-                   "%F, a seconds-precision sys_time for %T/%FT%T)");
+                   "one this format specifier requires -- sys_days or "
+                   "year_month_day for %F, sys_days or a seconds-precision "
+                   "sys_time for %T/%FT%T/%FT%TZ)");
       continue;
     }
 

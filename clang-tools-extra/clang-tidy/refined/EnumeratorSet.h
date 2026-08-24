@@ -20,12 +20,19 @@
 // Two constructs this unit reads, both over an EnumDecl's own
 // enumerator list (EnumDecl::enumerators(), no window arithmetic):
 //
-//   (a) enum-cast-outside-enumerator-range — a cast (C-style or
-//   static_cast) of a compile-time-constant integer into an enum type
-//   whose value matches no declared enumerator. The kernel seam's
-//   kernel_member asks whether the constant sits in the enumerator
-//   oneOf; a confirmed non-member is undetermined (the walk's oneOf
-//   seed has no member for that value), a confirmed member is silent.
+//   (a) enum-cast-value-out-of-range — a cast (C-style or static_cast)
+//   of a compile-time-constant integer into an enum type whose value
+//   matches no declared enumerator. The kernel seam's kernel_member
+//   asks whether the constant sits in the enumerator oneOf; a
+//   CONFIRMED non-member is a decided defect (both the cast's own
+//   constant operand and the enum's own enumerator set are compile-
+//   time-known, so the kernel's answer settles containment exactly the
+//   way DeclaredJudgment.cpp's declared-refinement-value-out-of-range
+//   settles a literal outside a declared numeric window — never
+//   "undetermined:", which sweep.ts's countTidyOutput would then refuse
+//   to let any marker hold). Only a missing/unresponsive seam is
+//   undetermined ("the kernel seam did not answer..."); a confirmed
+//   member is silent.
 //
 //   (b) missing-enumerator-arm — a switch over an enum value whose
 //   case labels do not cover every declared enumerator and carries no
@@ -59,11 +66,14 @@ class KernelSeam;
 /// target type is an EnumType and whose operand is a compile-time
 /// constant integer, when that constant does not match any declared
 /// enumerator. Loc is the cast's own getBeginLoc(). Message is
-/// "undetermined: enum-cast-outside-enumerator-range" (with a trailing
-/// parenthetical) when Seam confirms non-membership, or a kernel-seam
-/// failure reason when Seam is null/not live/does not answer. A
-/// constant that DOES match a declared enumerator emits no
-/// diagnostic — the cast is determined to land inside the oneOf.
+/// "enum-cast-value-out-of-range: N is not a member of Enum's declared
+/// enumerator set" when Seam CONFIRMS non-membership (a decided
+/// defect — designatable by a marker, never "undetermined:"), or
+/// "undetermined: enum-cast-outside-enumerator-range (...)" naming the
+/// seam failure reason when Seam is null/not live/does not answer (a
+/// genuinely open question). A constant that DOES match a declared
+/// enumerator emits no diagnostic — the cast is determined to land
+/// inside the oneOf.
 ///
 /// (b) Once per SwitchStmt over a bare (cast/paren-peeled) enum-typed
 /// expression that carries NO `default` arm, when the switch's own

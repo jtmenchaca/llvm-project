@@ -13,6 +13,7 @@
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/Expr.h"
+#include "clang/AST/ExprCXX.h"
 #include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/AST/Stmt.h"
 #include "clang/AST/Type.h"
@@ -64,18 +65,41 @@ bool isEqualsZeroGuard(const clang::Expr *Cond, const clang::ParmVarDecl *Diviso
 // once SignedOverflow.cpp and GuardedIndex.cpp needed the same window
 // arithmetic this unit first built.
 
-/// True when Then unconditionally leaves the function — a `return`
-/// as the sole statement, or the sole statement of a compound `{
-/// return ...; }` — the early-return shape guarded_divide's guard
-/// takes. Anything else (the branch falls through) does not
-/// discharge the premise for the CONTINUATION the way an early return
-/// does, so this stays narrow rather than approximating.
+/// True when S is (or, for a CompoundStmt, ends in) a `throw` —
+/// [except.throw]'s own control-transfer, the same terminates-the-arm
+/// reading DeclaredJudgment.cpp's own armStatementTerminates and
+/// CallResultWindow.cpp's own statementIsThrow already give a switch
+/// arm / a callee's own branch. Restated here (rather than shared)
+/// since this file owns no header those two already include.
+bool isThrowStatement(const clang::Stmt *S) {
+  if (!S)
+    return false;
+  if (const auto *E = clang::dyn_cast<clang::Expr>(S))
+    return clang::isa<clang::CXXThrowExpr>(E->IgnoreParenImpCasts());
+  if (const auto *Compound = clang::dyn_cast<clang::CompoundStmt>(S))
+    return !Compound->body_empty() &&
+           isThrowStatement(Compound->body_back());
+  return false;
+}
+
+/// True when Then unconditionally leaves the CONTINUATION below the
+/// guard — a `return` as the sole statement (or the sole statement of
+/// a compound `{ return ...; }`), OR a `throw` (E1.branch.cpp's own
+/// guarded_zero_check row: `if (x == 0) { throw ...; }` —
+/// [except.throw]: a thrown branch never falls through to the
+/// division below, discharging the SAME "this arm never reaches the
+/// continuation" premise a `return` does, so the fall-through's own
+/// divisor window is narrowed by the guard exactly as it would be
+/// after an early return). Anything else (the branch falls through)
+/// does not discharge the premise for the CONTINUATION, so this stays
+/// narrow rather than approximating.
 bool thenAlwaysReturns(const clang::Stmt *Then) {
-  if (clang::isa<clang::ReturnStmt>(Then))
+  if (clang::isa<clang::ReturnStmt>(Then) || isThrowStatement(Then))
     return true;
   if (const auto *Compound = clang::dyn_cast<clang::CompoundStmt>(Then)) {
     return Compound->size() == 1 &&
-           clang::isa<clang::ReturnStmt>(*Compound->body_begin());
+           (clang::isa<clang::ReturnStmt>(*Compound->body_begin()) ||
+            isThrowStatement(*Compound->body_begin()));
   }
   return false;
 }

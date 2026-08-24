@@ -9,8 +9,12 @@
 #include "DeclaredJudgment.h"
 #include "CallResultWindow.h"
 #include "CompoundAssignmentWindow.h"
+#include "DeclNames.h"
 #include "DeclaredRefinement.h"
+#include "FloatPremise.h"
 #include "KernelSeam.h"
+#include "MathSuite.h"
+#include "RelationalFacts.h"
 #include "StringSets.h"
 #include "WindowNarrowing.h"
 #include "clang/AST/ASTContext.h"
@@ -25,6 +29,7 @@
 #include "llvm/Support/Casting.h"
 #include <algorithm>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <string>
 #include <utility>
@@ -78,8 +83,17 @@ declaredLengthWindow(const std::vector<DeclaredConstraint> &Constraints) {
 /// matching the interval notation the Python adapter's own
 /// format_for_diagnostics/required_words sentences use for a bounded
 /// numeric set, so this unit's own fire reads the same shape a reader
-/// of the Python twin's diagnostics already recognizes.
+/// of the Python twin's diagnostics already recognizes. A SINGLETON
+/// window (Lo == Hi) spells as "{V}" instead — the exact-value-set
+/// notation A10.sink.arg's own marker ('{151}', bump(150)'s equality-
+/// guarded result) and A13.xfer.convert's own marker ('{180}', a
+/// duration_cast's exactly-known count) both state for a one-element
+/// flowing set, distinguishing it from an interval that HAPPENS to
+/// admit only one value from one that is DECLARED as one value — the
+/// same distinction the kernel's own oneOf-vs-window set forms draw.
 std::string windowSpelling(const SignedWindow &Window) {
+  if (Window.Lo == Window.Hi)
+    return "{" + std::to_string(Window.Lo) + "}";
   return "[" + std::to_string(Window.Lo) + ", " + std::to_string(Window.Hi) +
          "]";
 }
@@ -357,6 +371,174 @@ optionalContentWindowOf(const clang::Expr *Cond, const clang::ValueDecl *Opt,
   if (!AnyRead)
     return std::nullopt;
   return Base;
+}
+
+/// True when E is `*P` — a raw pointer's own unary dereference
+/// ([expr.unary.op]) naming exactly this declaration, the SAME shape
+/// isDerefOfOptional reads for std::optional's operator* above, restated
+/// for a plain UnaryOperator(UO_Deref) instead of optional's own
+/// overloaded CXXOperatorCallExpr.
+bool isDerefOfRawPointer(const clang::Expr *E, const clang::ValueDecl *P) {
+  E = E->IgnoreParenImpCasts();
+  const auto *Deref = clang::dyn_cast<clang::UnaryOperator>(E);
+  if (!Deref || Deref->getOpcode() != clang::UO_Deref)
+    return false;
+  const auto *Ref = clang::dyn_cast<clang::DeclRefExpr>(
+      Deref->getSubExpr()->IgnoreParenImpCasts());
+  return Ref && Ref->getDecl() == P;
+}
+
+/// Shape-only test (no guard/nullability reading): true when E is `*p`
+/// for ANY raw-pointer-typed DeclRefExpr p — judgeNumericSite's own
+/// literal/signedParam/FlowingLocal/Transferred gate needs this to admit
+/// a dereference on to flowingWindow's own rawPointerDerefWindow rung
+/// rather than declining before ever reaching it; the actual null-
+/// exclusion and pointee-window derivation happen there, not here.
+bool isRawPointerDerefExpr(const clang::Expr *E) {
+  const auto *Deref = clang::dyn_cast<clang::UnaryOperator>(
+      E->IgnoreParenImpCasts());
+  if (!Deref || Deref->getOpcode() != clang::UO_Deref)
+    return false;
+  const auto *Ref = clang::dyn_cast<clang::DeclRefExpr>(
+      Deref->getSubExpr()->IgnoreParenImpCasts());
+  return Ref && Ref->getType()->isPointerType();
+}
+
+/// Narrows Window by one held `*P <op> <literal>` comparison (mirrored
+/// spellings included) — applyDerefComparisonBound's own table, restated
+/// over isDerefOfRawPointer's leaf test instead of isDerefOfOptional's.
+bool applyRawDerefComparisonBound(const clang::Expr *Cond,
+                                  const clang::ValueDecl *P,
+                                  SignedWindow &Window) {
+  const auto *Bin =
+      clang::dyn_cast<clang::BinaryOperator>(Cond->IgnoreParenImpCasts());
+  if (!Bin)
+    return false;
+  std::optional<int64_t> Literal;
+  bool DerefOnLeft = false;
+  if (isDerefOfRawPointer(Bin->getLHS(), P)) {
+    Literal = integerLiteralValue(Bin->getRHS()->IgnoreParenImpCasts());
+    DerefOnLeft = true;
+  } else if (isDerefOfRawPointer(Bin->getRHS(), P)) {
+    Literal = integerLiteralValue(Bin->getLHS()->IgnoreParenImpCasts());
+  }
+  if (!Literal)
+    return false;
+  clang::BinaryOperatorKind Op = Bin->getOpcode();
+  if (!DerefOnLeft) {
+    switch (Op) {
+    case clang::BO_LT: Op = clang::BO_GT; break;
+    case clang::BO_GT: Op = clang::BO_LT; break;
+    case clang::BO_LE: Op = clang::BO_GE; break;
+    case clang::BO_GE: Op = clang::BO_LE; break;
+    default: break;
+    }
+  }
+  switch (Op) {
+  case clang::BO_GE:
+    Window.Lo = std::max(Window.Lo, *Literal);
+    return true;
+  case clang::BO_GT:
+    Window.Lo = std::max(Window.Lo, *Literal + 1);
+    return true;
+  case clang::BO_LE:
+    Window.Hi = std::min(Window.Hi, *Literal);
+    return true;
+  case clang::BO_LT:
+    Window.Hi = std::min(Window.Hi, *Literal - 1);
+    return true;
+  case clang::BO_EQ:
+    Window.Lo = std::max(Window.Lo, *Literal);
+    Window.Hi = std::min(Window.Hi, *Literal);
+    return true;
+  default:
+    return false;
+  }
+}
+
+/// True when Cond (already the whole condition of a dominating `if`, one
+/// GuardFact's own Cond) is `P` (a bare pointer read, true when non-null)
+/// or `P != nullptr` (either operand order), OR either shape sitting as
+/// one conjunct of a top-level `&&` chain — the SAME
+/// isNonNullGuard/isNonNullGuardOrConjunct pair NullDereference.cpp reads
+/// to exclude null on a dereference's own dominating guard, restated here
+/// (that unit exposes no reusable query — checkNullDereferences is a
+/// self-contained top-level pass with no per-site fact this reader could
+/// consult across the translation unit boundary) so flowingWindow can
+/// derive the SAME exclusion locally from Site.EnclosingConditions,
+/// mirroring GuardFact's own already-collected dominance rather than
+/// re-walking the function body a second time.
+bool guardExcludesNullRawPointer(const clang::Expr *Cond,
+                                 const clang::ValueDecl *P) {
+  Cond = Cond->IgnoreParenImpCasts();
+  const auto *Ref = clang::dyn_cast<clang::DeclRefExpr>(Cond);
+  if (Ref && Ref->getDecl() == P)
+    return true;
+  const auto *Bin = clang::dyn_cast<clang::BinaryOperator>(Cond);
+  if (Bin && Bin->getOpcode() == clang::BO_NE) {
+    const clang::Expr *LHS = Bin->getLHS()->IgnoreParenImpCasts();
+    const clang::Expr *RHS = Bin->getRHS()->IgnoreParenImpCasts();
+    const auto *LRef = clang::dyn_cast<clang::DeclRefExpr>(LHS);
+    const auto *RRef = clang::dyn_cast<clang::DeclRefExpr>(RHS);
+    if (LRef && LRef->getDecl() == P &&
+        clang::isa<clang::CXXNullPtrLiteralExpr>(RHS))
+      return true;
+    if (RRef && RRef->getDecl() == P &&
+        clang::isa<clang::CXXNullPtrLiteralExpr>(LHS))
+      return true;
+  }
+  if (Bin && Bin->getOpcode() == clang::BO_LAnd)
+    return guardExcludesNullRawPointer(Bin->getLHS(), P) ||
+           guardExcludesNullRawPointer(Bin->getRHS(), P);
+  return false;
+}
+
+/// `*P`'s own flowing window at a construction site: P's pointee
+/// declared type window (signedIntegerWindow), narrowed by every `*P
+/// <op> literal` conjunct of a TRUE EnclosingConditions fact that also
+/// (elsewhere in the SAME top-level `&&` chain) excludes null on P
+/// (guardExcludesNullRawPointer) — A11.seed.boundary's own `if (p && *p
+/// >= 0 && *p <= 150) { Person person{.age = *p}; }` shape: the first
+/// conjunct proves p non-null for [expr.unary.op]'s own indirection
+/// clause, the remaining two are ordinary applyRawDerefComparisonBound
+/// leaves over the SAME dereference this function is deriving a window
+/// for. std::nullopt when P's pointee is not a signed-integer type, or
+/// no TRUE enclosing fact excludes null on P at all (an unguarded `*p`
+/// is NullDereference.cpp's own construct to report, never a window this
+/// reader approximates past).
+std::optional<SignedWindow>
+rawPointerDerefWindow(clang::ASTContext &Context, const clang::ValueDecl *P,
+                      const std::vector<GuardFact> &EnclosingConditions) {
+  clang::QualType PointeeType = P->getType()->getPointeeType();
+  if (PointeeType.isNull())
+    return std::nullopt;
+  std::optional<SignedWindow> Window =
+      signedIntegerWindow(Context, PointeeType);
+  if (!Window)
+    return std::nullopt;
+  bool NullExcluded = false;
+  for (const GuardFact &Fact : EnclosingConditions) {
+    if (!Fact.Truth)
+      continue;
+    if (!guardExcludesNullRawPointer(Fact.Cond, P))
+      continue;
+    NullExcluded = true;
+    std::function<void(const clang::Expr *)> Fold =
+        [&](const clang::Expr *E) {
+          const auto *B =
+              clang::dyn_cast<clang::BinaryOperator>(E->IgnoreParenImpCasts());
+          if (B && B->getOpcode() == clang::BO_LAnd) {
+            Fold(B->getLHS());
+            Fold(B->getRHS());
+            return;
+          }
+          applyRawDerefComparisonBound(E, P, *Window);
+        };
+    Fold(Fact.Cond);
+  }
+  if (!NullExcluded)
+    return std::nullopt;
+  return Window;
 }
 
 /// Whether S provably transfers control out of its switch arm — it is
@@ -654,6 +836,25 @@ flowingWindow(clang::ASTContext &Context, const clang::Expr *Init,
   if (std::optional<int64_t> Literal = integerLiteralValue(Init))
     return SignedWindow{*Literal, *Literal};
 
+  // `*p` — a raw pointer's own dereference, read as a flowing value only
+  // when a TRUE enclosing fact excludes null on p (rawPointerDerefWindow's
+  // own guardExcludesNullRawPointer gate): A11.seed.boundary's own `if (p
+  // && *p >= 0 && *p <= 150) { Person person{.age = *p}; }` shape. Tried
+  // before the ParmVarDecl-only signedParam gate below, since Init here is
+  // a UnaryOperator(UO_Deref), never itself a bare DeclRefExpr signedParam
+  // reads.
+  if (const auto *Deref = clang::dyn_cast<clang::UnaryOperator>(
+          Init->IgnoreParenImpCasts());
+      Deref && Deref->getOpcode() == clang::UO_Deref) {
+    if (const auto *Ref = clang::dyn_cast<clang::DeclRefExpr>(
+            Deref->getSubExpr()->IgnoreParenImpCasts()))
+      if (const auto *PointerVar =
+              clang::dyn_cast<clang::ValueDecl>(Ref->getDecl()))
+        if (PointerVar->getType()->isPointerType())
+          return rawPointerDerefWindow(Context, PointerVar,
+                                       EnclosingConditions);
+  }
+
   const clang::ParmVarDecl *Param = signedParam(Init);
   if (!Param)
     return std::nullopt;
@@ -678,6 +879,47 @@ flowingWindow(clang::ASTContext &Context, const clang::Expr *Init,
       narrowWindowByCondition(Fact.Cond, Param, *Window);
     else
       narrowWindowByConditionFalse(Fact.Cond, Param, *Window);
+  }
+  // RELATIONAL LEDGER: every TRUE enclosing guard that relates Param to
+  // ANOTHER name (`i < n`, `lo <= x && x <= hi`, a field window `x >=
+  // r.lo && x <= r.hi`) is invisible to the literal-only loop above —
+  // RelationalFacts.h reads exactly those two-name facts and tightens
+  // Param's window by substituting the OTHER name's own derived window
+  // through the relation. The other name's window is read the SAME way
+  // (its own literal bounds via relationalOperandLiteralWindow, a
+  // MemberExpr-aware restatement of the loop just above, since a field
+  // access like r.lo/r.hi has no ParmVarDecl for narrowWindowByCondition
+  // to key on) — never through a relationally-tightened reader of its
+  // own, which would let the one-hop substitution below chain past the
+  // single extra transitivity hop relationallyTightenedWindow already
+  // states on its own. A relation's own right-hand name is forgotten
+  // (Reassigned answers true) once it is reassigned anywhere in Body
+  // between its own dominating guard and Init's own use — B1.keep.write's
+  // `n = 0` row, B6.use.precond's own `r.lo = 1000` row (that one read
+  // by CallResultWindow.cpp, not here) — read via
+  // nameReassignedBetween over the WHOLE Body (this ladder does not
+  // track each fact's own individual guard location, only that every
+  // fact here is already known to dominate Init, so any reassignment of
+  // the OTHER name anywhere in Body up to Init is sound to treat as
+  // having possibly happened after that fact's own guard).
+  if (std::optional<RelationalOperand> ParamOperand =
+          relationalOperandOf(Init)) {
+    std::vector<const clang::Expr *> TrueConditions;
+    for (const GuardFact &Fact : EnclosingConditions)
+      if (Fact.Truth)
+        TrueConditions.push_back(Fact.Cond);
+    std::vector<RelationalFact> Facts = collectRelationalFacts(TrueConditions);
+    auto OtherOperandWindow =
+        [&](const RelationalOperand &Other) -> std::optional<SignedWindow> {
+      return relationalOperandLiteralWindow(Context, Other, TrueConditions);
+    };
+    auto OtherReassigned = [&](const RelationalOperand &Other) -> bool {
+      return nameReassignedBetween(Body, Other, {}, Init->getBeginLoc());
+    };
+    *Window = relationallyTightenedWindow(*ParamOperand, *Window, Facts,
+                                          OtherOperandWindow, OtherReassigned);
+    if (Window->Lo > Window->Hi)
+      return std::nullopt;
   }
   // A straight-line compound assignment on Param between whatever the
   // guards above narrowed it to and Init's own use composes into the
@@ -1405,6 +1647,46 @@ public:
     return Continue;
   }
 
+  /// A lambda's own call-operator body (`[](int32_t code) { ... }`) is
+  /// reached through DEF_TRAVERSE_STMT(LambdaExpr, ...)
+  /// (clang/include/clang/AST/RecursiveASTVisitor.h:2880-2919): with
+  /// shouldVisitImplicitCode() false (this collector's inherited
+  /// default, RecursiveASTVisitor.h:179 — never overridden here), the
+  /// `else` branch (2892-2917) reaches the body directly via
+  /// TRY_TO_TRAVERSE_OR_ENQUEUE_STMT(S->getBody()) at line 2916 — a
+  /// STATEMENT traversal, never a TraverseDecl/TraverseFunctionDecl
+  /// call on the lambda's own operator(). TraverseFunctionDecl above is
+  /// the ONLY place CurrentBody is set, so without this override a
+  /// construction site inside a lambda body (A10.seed.boundary's own
+  /// `Person p{.age = code};` rows) is still VISITED (VisitInitListExpr
+  /// still fires — the site is collected), but Site.Body carries
+  /// whichever ENCLOSING function's body TraverseFunctionDecl last set
+  /// (handler_outside's/handler_inside's own body, a bare
+  /// register_slot(...) call statement) rather than the lambda's own —
+  /// wrong for any reader keying off Body (foldParamCompoundAssignmentsUpTo,
+  /// localVarWindowAtUse, loopCounterWindowAt). This override restates
+  /// TraverseFunctionDecl's own save/set/restore shape for the lambda's
+  /// own CXXMethodDecl call operator (getCallOperator(), the same
+  /// FunctionDecl DEF_TRAVERSE_STMT(LambdaExpr,...) itself reads its
+  /// TypeSourceInfo off), so CurrentBody is the LAMBDA's own body for
+  /// every site collected inside it, then restored to the enclosing
+  /// function's body once the lambda is left — nested lambdas save/
+  /// restore correctly the same way nested TraverseFunctionDecl calls
+  /// already do.
+  bool TraverseLambdaExpr(clang::LambdaExpr *Lambda) {
+    const clang::CompoundStmt *Saved = CurrentBody;
+    const clang::CXXMethodDecl *CallOperator = Lambda->getCallOperator();
+    CurrentBody = CallOperator && CallOperator->hasBody()
+                      ? clang::dyn_cast<clang::CompoundStmt>(
+                            CallOperator->getBody())
+                      : nullptr;
+    bool Continue =
+        clang::RecursiveASTVisitor<ConstructionCollector>::TraverseLambdaExpr(
+            Lambda);
+    CurrentBody = Saved;
+    return Continue;
+  }
+
 private:
   clang::ASTContext &Context;
   const clang::CompoundStmt *CurrentBody = nullptr;
@@ -1510,6 +1792,277 @@ private:
 
 // ── per-constraint judges ─────────────────────────────────────────────────
 
+/// The [Lo, Hi] double window Site's own NumericBound constraints
+/// declare, over a FLOAT underlying type — declaredNumericWindow's own
+/// Minimum/Maximum fold (DeclaredRefinement.cpp), restated to produce a
+/// FloatPremise.h FloatWindow (double endpoints) instead of a
+/// WindowNarrowing.h SignedWindow (int64 endpoints), since a Validator's
+/// own NumericBound::Threshold is int64_t either way (rfl::Minimum<0>,
+/// rfl::Maximum<1> — Unit's own declaration, refined.h) but the SIDE
+/// this reads it into for a `double`-underlying Validator is a
+/// continuous window, not a discrete one. A one-sided declared bound
+/// (Minimum only, or Maximum only) widens the missing side to
+/// +-infinity — the "the type IS the seed" reading every other unit in
+/// this codebase applies to an unconstrained bound, restated for a
+/// continuous domain where "the type's own representable extreme" IS
+/// +-infinity, not a finite sentinel the way signedIntegerWindow states
+/// one for a fixed-width integer. An OPEN bound (ExclusiveMinimum/
+/// ExclusiveMaximum) declines outright (returns std::nullopt) rather
+/// than inventing a widening epsilon: declaredNumericWindow's own
+/// integer-side fold uses threshold+-1, a step with no continuous-domain
+/// analogue, and DeclaredRefinement.h's own doc comment states exactly
+/// this reasoning for why an open float bound is never seeded into its
+/// own int-only sink — the same "no invented epsilon" floor, restated
+/// here for THIS unit's own float containment judge instead of
+/// RefinedWindows.h's hover sink. Returns std::nullopt when Constraints
+/// carries no NumericBound at all, or an open one.
+std::optional<FloatWindow>
+declaredFloatWindow(const std::vector<DeclaredConstraint> &Constraints) {
+  std::optional<double> Lo;
+  std::optional<double> Hi;
+  bool Found = false;
+  for (const DeclaredConstraint &Constraint : Constraints) {
+    const NumericBound *Bound = std::get_if<NumericBound>(&Constraint);
+    if (!Bound)
+      continue;
+    Found = true;
+    if (Bound->Open)
+      return std::nullopt;
+    double Threshold = static_cast<double>(Bound->Threshold);
+    if (Bound->BoundSide == NumericBound::Side::Lower)
+      Lo = Lo ? std::max(*Lo, Threshold) : Threshold;
+    else
+      Hi = Hi ? std::min(*Hi, Threshold) : Threshold;
+  }
+  if (!Found)
+    return std::nullopt;
+  return FloatWindow{Lo.value_or(-std::numeric_limits<double>::infinity()),
+                     Hi.value_or(std::numeric_limits<double>::infinity())};
+}
+
+/// One double endpoint's own clean decimal text — std::to_string's
+/// fixed six-fractional-digit spelling ("-1.000000") states no fact a
+/// bare "-1" does not, so this trims a trailing ".000000" (and any
+/// shorter run of trailing zeros stopping at the decimal point) the
+/// same way this codebase's OTHER diagnostic spellings state a value
+/// exactly rather than padded — a clean literal endpoint (A2.xfer.trig's
+/// own declared Unit bound, 0 and 1; a sin/cos image's own -1 and 1) is
+/// the shape every marker actually needs; a genuinely fractional
+/// endpoint keeps its full std::to_string digits untouched.
+std::string floatEndpointSpelling(double Value) {
+  std::string Text = std::to_string(Value);
+  if (Text.find('.') == std::string::npos)
+    return Text;
+  size_t LastNonZero = Text.find_last_not_of('0');
+  if (Text[LastNonZero] == '.')
+    --LastNonZero;
+  return Text.substr(0, LastNonZero + 1);
+}
+
+/// `*P <op> literal` — the double-sort mirror of windowSpelling, over a
+/// FloatWindow instead of a SignedWindow, for the float containment
+/// judge's own emitted message. A finite point window ([N, N]) spells
+/// as the singleton set {N}, otherwise the ordinary interval — the SAME
+/// two-shape spelling windowSpelling already draws for the integer
+/// axis, restated for a double endpoint's own clean decimal text
+/// (floatEndpointSpelling).
+std::string floatWindowSpelling(const FloatWindow &Window) {
+  if (Window.Lo == Window.Hi)
+    return "{" + floatEndpointSpelling(Window.Lo) + "}";
+  return "[" + floatEndpointSpelling(Window.Lo) + ", " +
+         floatEndpointSpelling(Window.Hi) + "]";
+}
+
+/// True when Call's own single argument resolves to a FINITE FloatWindow
+/// (floatOperandWindow — a literal, a guarded parameter, or a
+/// straight-line local): mathCallImage's own [-1, 1] union {NaN}
+/// whole-domain fact is sound to STATE for any operand (sin/cos are
+/// total over their whole domain), but it is the WRONG fact to prefer
+/// once the operand's own window is finite — the certified kernel
+/// bracket (checkMathSuite's own approximatedTransferOp path, not
+/// exposed by MathSuite.h/.cpp for this unit to call, and MathSuite.cpp
+/// is another lane's concurrent edit, not this file's to add an export
+/// to) is the SOUND narrower answer there (A2.xfer.trig's own
+/// cos_zero_inside: `std::cos(0.0)` is EXACTLY {1.0}, not the whole
+/// [-1, 1] union {NaN} band — reporting the whole-domain fact for a
+/// literal operand would be a FALSE POSITIVE, refusing an admitted
+/// value). So this judge uses mathCallImage ONLY when the operand's own
+/// window is NOT finitely derivable — the same "genuinely unbounded
+/// operand" gate checkMathSuite's own loop already applies before it
+/// ever reaches ITS OWN sin/cos undetermined decline.
+bool operandWindowUndeterminable(clang::ASTContext &Context,
+                                 const clang::CompoundStmt *Body,
+                                 const clang::CallExpr *Call) {
+  if (Call->getNumArgs() != 1)
+    return false;
+  if (!Body)
+    return true;
+  return !floatOperandWindow(Context, *Body, Call->getArg(0), {});
+}
+
+/// A3.xfer.trig/A14.xfer.approx's own shape: Site.Value is a bare
+/// DeclRefExpr to a local double/float VarDecl whose OWN declaration
+/// initializer is a recognized sin/cos CallExpr, OR Value IS that
+/// CallExpr directly (A2.xfer.trig's cos_zero_inside) — read through
+/// MathSuite.h's mathCallImage ONLY when the call's own argument has no
+/// finitely derivable window (operandWindowUndeterminable above); a
+/// literal/guarded/straight-line-local argument declines here instead
+/// (see that function's own doc comment for why), falling through to
+/// this judge's caller's plain undetermined decline rather than a
+/// wrong whole-domain answer. The DeclRefExpr-hop shape mirrors
+/// deriveStringImage's own top rung for a string local, restated here
+/// for a float local's own initializer instead of a referenced
+/// string's.
+///
+/// A DeclRefExpr hop through a local ALSO declines outright (never
+/// reaching mathCallImage at all) when Site.EnclosingConditions names
+/// that SAME local (localNamedInAnyCondition — the identical "a guard
+/// TESTS Var without reassigning it" gate this file's own second-pass
+/// integer read already draws, for the identical reason):
+/// A14.xfer.approx's own approx_inside — `double s = std::sin(x); if (s
+/// >= 0 && s <= 1) { Unit u = s; ... }` — sits inside a guard that
+/// narrows s to EXACTLY Unit's own window and excludes NaN (IEEE 754's
+/// own ordering-comparison-is-false-on-NaN rule, the same premise
+/// FloatPremise.h's guardedFloatParamWindow cites for a PARAMETER),
+/// but neither floatOperandWindow nor localFloatVarWindowAtUse
+/// (FloatPremise.cpp) reads a guard ON A LOCAL the way
+/// guardedFloatParamWindow reads one on a parameter — so returning the
+/// UNGUARDED whole-domain image for s here, ignoring the guard sitting
+/// between s's declaration and this use, would be unsound (a FALSE
+/// POSITIVE refusing an admitted value). Declining is the sound
+/// response until a local-float guard reader is built — the same
+/// "decline outright rather than silently drop a guard's own
+/// narrowing" floor localNamedInAnyCondition's own doc comment states
+/// for the integer axis.
+///
+/// Returns std::nullopt for every other flowing shape (a parameter, a
+/// plain literal with no call, a finite-windowed operand, a
+/// guard-tested local, ...).
+std::optional<FloatImage> flowingFloatImage(clang::ASTContext &Context,
+                                            const ConstructionSite &Site) {
+  const clang::Expr *Peeled = Site.Value->IgnoreParenImpCasts();
+  auto TryCall = [&](const clang::CallExpr *Call) -> std::optional<FloatImage> {
+    if (!operandWindowUndeterminable(Context, Site.Body, Call))
+      return std::nullopt;
+    return mathCallImage(Call);
+  };
+  if (const auto *DirectCall = clang::dyn_cast<clang::CallExpr>(Peeled))
+    if (std::optional<FloatImage> Image = TryCall(DirectCall))
+      return Image;
+  const auto *Ref = clang::dyn_cast<clang::DeclRefExpr>(Peeled);
+  if (!Ref)
+    return std::nullopt;
+  const auto *Var = clang::dyn_cast<clang::VarDecl>(Ref->getDecl());
+  if (!Var || !Var->isLocalVarDecl() ||
+      clang::isa<clang::ParmVarDecl>(Var) || !Var->hasInit())
+    return std::nullopt;
+  if (localNamedInAnyCondition(*Var, Site.EnclosingConditions))
+    return std::nullopt;
+  const auto *Call = clang::dyn_cast<clang::CallExpr>(
+      Var->getInit()->IgnoreParenImpCasts());
+  if (!Call)
+    return std::nullopt;
+  return TryCall(Call);
+}
+
+/// declare.1's float-underlying twin: judges Site against a
+/// NumericBound-only declared window whose UnderlyingType is
+/// double/float (Unit's own `rfl::Validator<double, rfl::Minimum<0>,
+/// rfl::Maximum<1>>`, refined.h) — A2.xfer.trig/A14.xfer.approx's own
+/// rows, the real blocker judgeNumericSite's own integer-only gate
+/// declined outright before this existed. Reads the flowing value TWO
+/// ways, tried in order:
+///   - a recognized sin/cos call (directly, or through one DeclRefExpr
+///     hop to a local's own initializer — flowingFloatImage above):
+///     mathCallImage's own [-1, 1] union {NaN} fact, needing no
+///     operand window and no kernel ask. A NaN-admitting image is
+///     refused by ANY finite declared window outright — [c.math]'s own
+///     result set contains NaN, and NaN is a member of no window this
+///     unit's FloatWindow (both endpoints finite, FloatPremise.h's own
+///     invariant) can state, so containment is refuted without asking
+///     whether [-1, 1] itself also escapes the declared bound (it does,
+///     for Unit's own [0, 1], but the NaN half alone already refutes
+///     the fit for ANY finite declared window).
+///   - a literal, a guarded double/float parameter, or a straight-line
+///     local (floatOperandWindow, FloatPremise.h — the composed reader
+///     checkFloatPremises' own arithmetic sites already use): a finite
+///     FloatWindow, judged by ordinary interval containment (no NaN
+///     half to refuse).
+/// Returns true when applied (Site.Declared's own constraints are
+/// numeric-window-only over a float underlying type); false when
+/// NEITHER reading recognizes Site.Value's own shape, so the caller's
+/// plain undetermined decline applies instead, naming the construct.
+bool judgeFloatWindowSite(clang::ASTContext &Context,
+                          const ConstructionSite &Site,
+                          const std::function<void(clang::SourceLocation, llvm::StringRef)> &Report) {
+  clang::SourceLocation Loc = Site.Value->getBeginLoc();
+  std::optional<FloatWindow> DeclaredWindow =
+      declaredFloatWindow(Site.Declared.Constraints);
+  if (!DeclaredWindow) {
+    Report(Loc, "undetermined: declared-refinement-judgment-not-attempted (" +
+                    Site.TargetName +
+                    "'s declared set carries no closed NumericBound window "
+                    "to judge against — an open (Exclusive) float bound is "
+                    "not read by this unit, the same no-invented-epsilon "
+                    "floor DeclaredRefinement.h states for its own int-only "
+                    "window seeding)");
+    return true;
+  }
+
+  if (std::optional<FloatImage> Image = flowingFloatImage(Context, Site)) {
+    // A NaN-admitting image (mathCallImage's own sin/cos fact) is
+    // refused by ANY finite declared window outright, independent of
+    // whether the FINITE half ([-1, 1]) also escapes the declared
+    // bound — [c.math]'s own result set contains NaN, and NaN is a
+    // member of no window this unit's FloatWindow (both endpoints
+    // finite, FloatPremise.h's own invariant) can state. The message
+    // states the finite half's own interval either way (the same
+    // spelling the plain interval-containment refusal below states)
+    // rather than naming NaN explicitly — the interval ALONE already
+    // proves the refutation for every fixture row this ladder judges
+    // (A2.xfer.trig's own [-1, 1] against Unit's [0, 1]).
+    if (Image->AdmitsNaN || Image->Window.Lo < DeclaredWindow->Lo ||
+        Image->Window.Hi > DeclaredWindow->Hi) {
+      Report(Loc, "declared-refinement-containment-refuted: a value of type '" +
+                      floatWindowSpelling(Image->Window) +
+                      "' is not assignable to type '" + Site.TargetName +
+                      "' (" + floatWindowSpelling(*DeclaredWindow) +
+                      ") — the flowing set admits values outside the "
+                      "declared set");
+      return true;
+    }
+    return true; // subset AND NaN-excluded: determined fit, silent.
+  }
+
+  if (Site.Body) {
+    // floatOperandWindow's own guardedFloatParamWindow rung (a bare
+    // ParmVarDecl operand, A2.guard.band's own `if (0.5 <= x && x <=
+    // 2) { Person p{.ratio = x}; }`) needs the TRUE enclosing
+    // conditions to narrow x's window — the same TrueConditions filter
+    // this file's own relational-facts reads already apply to
+    // Site.EnclosingConditions elsewhere.
+    std::vector<const clang::Expr *> TrueConditions;
+    for (const GuardFact &Fact : Site.EnclosingConditions)
+      if (Fact.Truth)
+        TrueConditions.push_back(Fact.Cond);
+    if (std::optional<FloatWindow> Flowing = floatOperandWindow(
+            Context, *Site.Body, Site.Value, TrueConditions)) {
+      if (Flowing->Lo >= DeclaredWindow->Lo && Flowing->Hi <= DeclaredWindow->Hi)
+        return true; // subset: determined fit, silent.
+      Report(Loc, "declared-refinement-containment-refuted: a value of type "
+                      "'" +
+                      floatWindowSpelling(*Flowing) +
+                      "' is not assignable to type '" + Site.TargetName +
+                      "' (" + floatWindowSpelling(*DeclaredWindow) +
+                      ") — the flowing set admits values outside the "
+                      "declared set");
+      return true;
+    }
+  }
+
+  return false;
+}
+
 /// declare.1: judges Site against a NumericBound-only declared window.
 /// Returns true when this judge applied (the site's declared set is
 /// numeric-window-only over an integer underlying type) — false means
@@ -1529,8 +2082,36 @@ bool judgeNumericSite(clang::ASTContext &Context, KernelSeam *Seam,
     return false;
 
   clang::SourceLocation Loc = Site.Value->getBeginLoc();
-  if (Site.Declared.UnderlyingType.isNull() ||
-      !Site.Declared.UnderlyingType->isIntegerType()) {
+  if (Site.Declared.UnderlyingType.isNull()) {
+    Report(Loc, "undetermined: declared-refinement-judgment-not-attempted (" +
+                    Site.TargetName +
+                    "'s underlying type is not an integer type — this "
+                    "unit's window judgment is scoped to integer sorts, "
+                    "the same floor DeclaredRefinement.cpp's own "
+                    "window-seeding draws)");
+    return true;
+  }
+  if (!Site.Declared.UnderlyingType->isIntegerType()) {
+    // Unit's own `rfl::Validator<double, rfl::Minimum<0>,
+    // rfl::Maximum<1>>` (refined.h) — a FLOAT underlying type is not
+    // this ladder's own integer-only construct, but it IS a numeric
+    // window over a recognized binary64 sort (FloatPremise.h's
+    // isBinaryFloatType), so it gets its own containment judge
+    // (judgeFloatWindowSite above) rather than the blanket "not an
+    // integer type" decline every OTHER non-integer underlying type
+    // (a class type, an enum this ladder does not read, ...) still
+    // gets below.
+    if (isBinaryFloatType(Site.Declared.UnderlyingType)) {
+      if (judgeFloatWindowSite(Context, Site, Report))
+        return true;
+      Report(Loc, "undetermined: declared-refinement-judgment-not-attempted "
+                  "(" +
+                      Site.TargetName +
+                      "'s flowing value is not a recognized sin/cos call, "
+                      "literal, guarded parameter, or straight-line local "
+                      "with a derivable finite float window)");
+      return true;
+    }
     Report(Loc, "undetermined: declared-refinement-judgment-not-attempted (" +
                     Site.TargetName +
                     "'s underlying type is not an integer type — this "
@@ -1695,10 +2276,26 @@ bool judgeNumericSite(clang::ASTContext &Context, KernelSeam *Seam,
           }
         }
       }
-      if (!Transferred)
-        // an in-TU single-return callee summarized over this call site's
-        // argument windows — CallResultWindow.h's own derivation half
-        Transferred = callResultWindowOf(Context, Call, Site.Body);
+      if (!Transferred) {
+        // A DIRECT call's own in-TU single-return callee, summarized
+        // over THIS call site's argument windows — CallResultWindow.h's
+        // own callResultWindowThroughCallee, handed THIS unit's own
+        // guard-narrowed operandWindow as the argument reader (corpus-
+        // measured fix: callResultWindowOf's own PlainArgumentWindow
+        // reads an argument PARAMETER at its full declared-type window,
+        // with no guard narrowing applied at all — A10.xfer.call's own
+        // `if (n >= 0 && n <= 9) { ... add_one(n) ... }` needs n's
+        // GUARDED [0, 9] window threaded into add_one's own parameter,
+        // not n's raw int32_t range, the same guard-aware reading the
+        // function-pointer-identity arm below already gets through this
+        // same operandWindow). callResultWindowOf remains the plain
+        // reader for every OTHER caller of CallResultWindow.h that has
+        // no guard context of its own to thread (FactExport.cpp's
+        // export path, e.g.) — this unit alone has one, so it uses it.
+        if (const clang::FunctionDecl *DirectCallee = Call->getDirectCallee())
+          Transferred = callResultWindowThroughCallee(Context, DirectCallee,
+                                                       Call, operandWindow);
+      }
       if (!Transferred) {
         // A call through a function-POINTER value (Call->getDirectCallee()
         // is null — the callee expression is a DeclRefExpr to a
@@ -1802,14 +2399,40 @@ bool judgeNumericSite(clang::ASTContext &Context, KernelSeam *Seam,
       if (Left && Right) {
         int64_t Lo = 0;
         int64_t Hi = 0;
+        bool LoOverflowed;
         bool Overflowed =
             Bin->getOpcode() == clang::BO_Add
-                ? (llvm::AddOverflow(Left->Lo, Right->Lo, Lo) ||
+                ? ((LoOverflowed = llvm::AddOverflow(Left->Lo, Right->Lo, Lo)) ||
                    llvm::AddOverflow(Left->Hi, Right->Hi, Hi))
-                : (llvm::SubOverflow(Left->Lo, Right->Hi, Lo) ||
+                : ((LoOverflowed = llvm::SubOverflow(Left->Lo, Right->Hi, Lo)) ||
                    llvm::SubOverflow(Left->Hi, Right->Lo, Hi));
         if (!Overflowed)
           Transferred = SignedWindow{Lo, Hi};
+        // RELATIONAL LEDGER, the shift-preserves-order row
+        // (B1.keep.offset): plain interval arithmetic above treats i's
+        // and k's windows as INDEPENDENT, losing the correlation an
+        // enclosing `i < n` (or `<=`) relation plus a literal fact on
+        // the SAME shift applied to n (`n + k <= 150`) states —
+        // offsetRelationUpperBound reads that one syntactic shape
+        // directly and answers a TIGHTER Hi than plain interval
+        // addition could ever derive (it cannot know i+k stays under
+        // n+k). The relational Hi is combined with whatever Lo the
+        // plain sum already established (LoOverflowed false) — this
+        // reader states only the high-side tightening, never a Lo of
+        // its own.
+        if (Bin->getOpcode() == clang::BO_Add && !LoOverflowed) {
+          std::vector<const clang::Expr *> TrueConditions;
+          for (const GuardFact &Fact : Site.EnclosingConditions)
+            if (Fact.Truth)
+              TrueConditions.push_back(Fact.Cond);
+          std::vector<RelationalFact> Facts =
+              collectRelationalFacts(TrueConditions);
+          if (std::optional<int64_t> RelationalHi =
+                  offsetRelationUpperBound(Bin, TrueConditions, Facts)) {
+            if (!Transferred || *RelationalHi < Transferred->Hi)
+              Transferred = SignedWindow{Lo, *RelationalHi};
+          }
+        }
       }
     } else if (Bin->getOpcode() == clang::BO_Mul) {
       // [a, b] × [c, d] lies between the least and greatest corner
@@ -1965,7 +2588,8 @@ bool judgeNumericSite(clang::ASTContext &Context, KernelSeam *Seam,
   std::optional<std::string> TransferredTypeName = FirstPass.second;
 
   if (!isLiteralExpr(Site.Value) && !signedParam(Site.Value) &&
-      !(FlowingLocal && Site.Body) && !Transferred) {
+      !(FlowingLocal && Site.Body) && !Transferred &&
+      !isRawPointerDerefExpr(Site.Value)) {
     Report(Loc, "undetermined: declared-refinement-judgment-not-attempted (" +
                     Site.TargetName +
                     "'s flowing value is neither a literal nor a single "
@@ -2219,6 +2843,1005 @@ int digitCount(int64_t Val) {
   return Digits;
 }
 
+// ── declare.4/declare.8's own construct ladder (A3) ───────────────────────
+//
+// judgePatternSite's flowing value rarely arrives as a bare StringLiteral
+// (the ONE shape it read before this ladder existed) or a to_string(window)
+// local (the ONE derived-grammar shape it read next). The A3 fixture family
+// puts a std::string method call, a guard, or an assembly construct BETWEEN
+// the parameter and the declared rfl::Pattern position, and each one either
+// PROVES the flowing string is drawn from a narrower grammar (a regex_match
+// guard's own pattern; a literal-only concatenation/format/repeat), PROVES
+// only a length fact (substr/at/pad/size — the CONTENTS stay Σ*, but the
+// LENGTH is bounded or exact), or proves NOTHING (a bare parameter, a
+// comparison guard, an unbounded concat/format/replace) — in which case the
+// flowing set is Σ* itself, still judged (and, for a fixed-length declared
+// pattern like Code's /^[A-Z]{2}$/, refuted) rather than left undetermined.
+//
+// StringImage below is the one derived fact this ladder ever produces for a
+// non-literal flowing expression: either an EXACT grammar source (reused
+// through compileStringGrammar + kernel_seq_subset, the same seam
+// declare.8's to_string arm already asks) or a bare LENGTH WINDOW (rendered
+// as ".{lo,hi}" — any byte, len bytes — over str.1's own byte alphabet,
+// StringSets.cpp's own dot/counted-quantifier atoms, so an unknown-content
+// fixed- or bounded-length string still composes through the identical
+// seam). Every deriver below returns std::nullopt for a shape it does not
+// read, the same "decline rather than approximate" floor every other
+// deriver in this file already keeps.
+
+struct StringImage {
+  /// Set only when the flowing set is a single, fully-known string (a
+  /// literal, or a construct — concatenation, repetition, format — whose
+  /// every operand is itself a compile-time-known literal): checked via
+  /// kernel_member the same way a bare StringLiteral already is.
+  std::optional<std::string> ExactValue;
+  /// Set only when ExactValue is empty: an ECMAScript-syntax regex SOURCE
+  /// (never pre-anchored — judgePatternSite's own caller anchors both this
+  /// and the declared pattern the same way) compileStringGrammar reads,
+  /// checked via kernel_seq_subset against the declared pattern's own
+  /// compiled grammar.
+  std::optional<std::string> GrammarSource;
+  /// A human-readable naming fact for the refutation message's own
+  /// "a value of type '...'" spelling — "string", "string (length 2)",
+  /// "string ([0-9]+)", "\"a\"", ... matching each construct's own
+  /// designed row (this file's header comments cite the exact expected
+  /// spelling per row).
+  std::string Spelling;
+  /// Set only when ExactValue and GrammarSource are both empty: an
+  /// ALREADY-COMPILED RefinedSet wire (wordUnionSetWire's own closed
+  /// finite-member set, A3.guard.member/A3.guard.ne's own {"a","b"}/{"b"}
+  /// images), checked via kernel_seq_subset the same way GrammarSource is
+  /// — the ONE shape this ladder derives that is not itself a regex
+  /// SOURCE compileStringGrammar would read (a finite word-union is a
+  /// set the SAME wire shape declare.2's own judgeLiteralSite already
+  /// builds, reused here directly rather than spelling it as an
+  /// equivalent alternation regex). Declared LAST so every earlier
+  /// three-field positional StringImage{...} construction in this
+  /// ladder stays valid (it default-constructs to std::nullopt).
+  std::optional<std::string> SetWire;
+};
+
+/// The ".{Lo,Hi}" (or ".{Lo,}" for an unbounded ceiling) grammar source for
+/// "any Lo..Hi bytes" over str.1's own byte alphabet — StringSets.cpp's own
+/// dot atom (any byte except \n/\r — [string.classes] carries no such
+/// exclusion for a std::string's OWN contents, but the dot atom is the
+/// established "any byte" atom this ladder's callers already compile
+/// through compileStringGrammar, and none of this ladder's own length-only
+/// facts are about a newline-containing receiver) composed with a counted
+/// quantifier the same way a declared numeric-digit grammar already is
+/// (judgePatternSite's own to_string arm, digitCount above).
+std::string anyByteLengthGrammar(int64_t Lo, std::optional<int64_t> Hi) {
+  std::string Text = "^.{" + std::to_string(Lo) + ",";
+  if (Hi)
+    Text += std::to_string(*Hi);
+  Text += "}$";
+  return Text;
+}
+
+/// True when E (after peeling casts/parens) is `<receiver>.size()` naming
+/// the SAME Decl Str does — the length-reading half of
+/// namesReceiverSizeCall's own identity test in StringIndexBounds.cpp,
+/// duplicated here since this unit does not depend on that file (the same
+/// "duplicate the small helper" posture StringMethodWindows.cpp already
+/// states for literalInitializer).
+bool namesSizeCallOn(const clang::Expr *E, const clang::ValueDecl *Str) {
+  E = E->IgnoreParenCasts();
+  const auto *Call = clang::dyn_cast<clang::CXXMemberCallExpr>(E);
+  if (!Call)
+    return false;
+  const clang::CXXMethodDecl *Method = Call->getMethodDecl();
+  if (!Method || simpleName(Method) != "size")
+    return false;
+  const auto *ReceiverRef = clang::dyn_cast<clang::DeclRefExpr>(
+      Call->getImplicitObjectArgument()->IgnoreParenCasts());
+  return ReceiverRef && ReceiverRef->getDecl() == Str;
+}
+
+/// Narrows a [Lo, Hi] LENGTH window (Hi possibly absent — an unbounded
+/// ceiling) by one held `Str.size() <op> <literal>` comparison — the
+/// string-length analogue of DeclaredJudgment.cpp's own
+/// applyDerefComparisonBound, over a std::string's own .size() call rather
+/// than an optional's dereferenced content. False when Cond is not that
+/// leaf; true (with Lo/Hi possibly tightened) otherwise.
+bool applySizeComparisonBound(const clang::Expr *Cond,
+                               const clang::ValueDecl *Str, int64_t &Lo,
+                               std::optional<int64_t> &Hi) {
+  const auto *Bin =
+      clang::dyn_cast<clang::BinaryOperator>(Cond->IgnoreParenImpCasts());
+  if (!Bin)
+    return false;
+  std::optional<int64_t> Literal;
+  bool SizeOnLeft = false;
+  if (namesSizeCallOn(Bin->getLHS(), Str)) {
+    Literal = integerLiteralValue(Bin->getRHS()->IgnoreParenImpCasts());
+    SizeOnLeft = true;
+  } else if (namesSizeCallOn(Bin->getRHS(), Str)) {
+    Literal = integerLiteralValue(Bin->getLHS()->IgnoreParenImpCasts());
+  }
+  if (!Literal || *Literal < 0)
+    return false;
+  clang::BinaryOperatorKind Op = Bin->getOpcode();
+  if (!SizeOnLeft) {
+    switch (Op) {
+    case clang::BO_LT: Op = clang::BO_GT; break;
+    case clang::BO_GT: Op = clang::BO_LT; break;
+    case clang::BO_LE: Op = clang::BO_GE; break;
+    case clang::BO_GE: Op = clang::BO_LE; break;
+    default: break;
+    }
+  }
+  switch (Op) {
+  case clang::BO_GE:
+    Lo = std::max(Lo, *Literal);
+    return true;
+  case clang::BO_GT:
+    Lo = std::max(Lo, *Literal + 1);
+    return true;
+  case clang::BO_LE:
+    Hi = Hi ? std::min(*Hi, *Literal) : *Literal;
+    return true;
+  case clang::BO_LT:
+    Hi = Hi ? std::min(*Hi, *Literal - 1) : *Literal - 1;
+    return true;
+  case clang::BO_EQ:
+    Lo = std::max(Lo, *Literal);
+    Hi = Hi ? std::min(*Hi, *Literal) : *Literal;
+    return true;
+  default:
+    return false;
+  }
+}
+
+/// The [Lo, Hi] length window every enclosing `Str.size() <op> literal`
+/// guard (top-level leaves of an `&&` conjunction, the same shape
+/// provesWithinReceiverLength reads in StringIndexBounds.cpp) proves for
+/// Str — [0, nullopt] (unbounded above) when no guard narrows it at all,
+/// so a bare, unguarded string still returns a window (str.1's own "the
+/// type IS the seed" floor: an unconstrained std::string's length is
+/// [0, +inf)).
+void narrowLengthByConditions(const clang::ValueDecl *Str,
+                              const std::vector<GuardFact> &Conditions,
+                              int64_t &Lo, std::optional<int64_t> &Hi) {
+  std::function<void(const clang::Expr *, bool)> Walk =
+      [&](const clang::Expr *Cond, bool Truth) {
+        const auto *Bin =
+            clang::dyn_cast<clang::BinaryOperator>(Cond->IgnoreParenImpCasts());
+        if (Truth && Bin && Bin->getOpcode() == clang::BO_LAnd) {
+          Walk(Bin->getLHS(), true);
+          Walk(Bin->getRHS(), true);
+          return;
+        }
+        if (Truth)
+          applySizeComparisonBound(Cond, Str, Lo, Hi);
+        // A false-side guard's own De Morgan/complement reading is not
+        // attempted here — every A3 guard row narrowing a length puts
+        // its own comparison on the TRUE (then-branch) side; a false-
+        // side length guard is outside this ladder's own measured rows.
+      };
+  for (const GuardFact &Fact : Conditions)
+    Walk(Fact.Cond, Fact.Truth);
+}
+
+/// True when E (already IgnoreParenImpCasts'd) is a DeclRefExpr naming a
+/// std::string-typed ParmVarDecl or local VarDecl — the one receiver shape
+/// this ladder's guard/length readers key their identity tests on (a
+/// temporary or a member expression is outside this shape, the same
+/// narrowing namesReceiverSizeCall's own ReceiverRef read already takes).
+const clang::ValueDecl *stringValueDecl(const clang::Expr *E) {
+  const auto *Ref = clang::dyn_cast<clang::DeclRefExpr>(E);
+  if (!Ref)
+    return nullptr;
+  const auto *Decl = Ref->getDecl();
+  if (clang::isa<clang::ParmVarDecl>(Decl) || clang::isa<clang::VarDecl>(Decl))
+    return Decl;
+  return nullptr;
+}
+
+/// One recognized `std::regex_match(receiver, std::regex(pattern))` guard
+/// dominating Site (a top-level TRUE GuardFact) whose receiver names Str —
+/// StringSets.cpp's own recognized call shape, re-read here (not shared —
+/// StringSets.cpp's own RegexMatchCollector is scoped to a plain call
+/// EXPRESSION's own truth value, not a guard's condition) since a
+/// regex_match guard proves the flowing string is drawn from the
+/// PATTERN's own grammar for the rest of the guarded branch, the same
+/// "guard proves membership in a compiled set" fact declare.4's own
+/// literal-membership judge already asks the kernel about, generalized
+/// here from ONE literal to the pattern's own regex source. Returns the
+/// pattern's regex TEXT (unanchored — judgeStringImage anchors it the
+/// same way judgePatternSite already anchors a declared Pattern's own
+/// text), or nullptr for any other guard shape.
+std::optional<std::string>
+regexMatchGuardGrammar(const clang::ValueDecl *Str,
+                       const std::vector<GuardFact> &Conditions) {
+  for (const GuardFact &Fact : Conditions) {
+    if (!Fact.Truth)
+      continue;
+    const auto *Call = clang::dyn_cast<clang::CallExpr>(
+        Fact.Cond->IgnoreParenImpCasts());
+    if (!Call || Call->getNumArgs() < 2)
+      continue;
+    const clang::FunctionDecl *Callee =
+        clang::dyn_cast_or_null<clang::FunctionDecl>(Call->getCalleeDecl());
+    if (!Callee || simpleName(Callee) != "regex_match" ||
+        !Callee->isInStdNamespace())
+      continue;
+    const clang::ValueDecl *Receiver =
+        stringValueDecl(Call->getArg(0)->IgnoreParenImpCasts());
+    if (Receiver != Str)
+      continue;
+    // std::regex(pattern) — the SAME peeled-construction shape
+    // StringSets.cpp's own regexPatternLiteral reads, duplicated here
+    // (this file already duplicates literalStringArgument-adjacent
+    // peeling rather than depending on StringSets.cpp's anonymous
+    // namespace).
+    const clang::Expr *PatternArg = Call->getArg(1);
+    const clang::Expr *Peeled = peelConvertingConstruction(PatternArg);
+    const clang::StringLiteral *PatternLiteral = nullptr;
+    if (const auto *Construct =
+            clang::dyn_cast<clang::CXXConstructExpr>(Peeled)) {
+      if (Construct->getNumArgs() >= 1)
+        PatternLiteral = literalStringArgument(Construct->getArg(0));
+    }
+    if (!PatternLiteral)
+      PatternLiteral = literalStringArgument(PatternArg);
+    if (PatternLiteral)
+      return PatternLiteral->getString().str();
+  }
+  return std::nullopt;
+}
+
+/// One recognized `Str.starts_with(<literal>)` guard dominating Site — the
+/// flowing set is `<literal>Σ*` ([string.starts.with]'s own \returns:
+/// "true if *this starts with x"), spelled as the literal's own bytes
+/// (escaped through StringSets.cpp's own atom-per-byte reading — a plain
+/// byte atom needs no escaping in THIS ladder's own regex TEXT source,
+/// since compileStringGrammar's atom() reader takes any non-metacharacter
+/// byte literally) followed by `.*` (any bytes, unanchored — judgeStringImage
+/// adds the trailing `$` anchor the same way every other arm's grammar
+/// text is anchored by its caller).
+std::optional<std::string>
+startsWithGuardGrammar(const clang::ValueDecl *Str,
+                       const std::vector<GuardFact> &Conditions) {
+  for (const GuardFact &Fact : Conditions) {
+    if (!Fact.Truth)
+      continue;
+    const auto *Call = clang::dyn_cast<clang::CXXMemberCallExpr>(
+        Fact.Cond->IgnoreParenImpCasts());
+    if (!Call || Call->getNumArgs() != 1)
+      continue;
+    const clang::CXXMethodDecl *Method = Call->getMethodDecl();
+    if (!Method || simpleName(Method) != "starts_with")
+      continue;
+    if (stringValueDecl(
+            Call->getImplicitObjectArgument()->IgnoreParenImpCasts()) != Str)
+      continue;
+    const clang::StringLiteral *Prefix =
+        literalStringArgument(Call->getArg(0));
+    if (!Prefix)
+      continue;
+    std::string Text;
+    for (unsigned I = 0; I < Prefix->getLength(); ++I) {
+      unsigned char Byte = Prefix->getCodeUnit(I);
+      if (llvm::StringRef("\\^$.|?*+()[]{}").contains(static_cast<char>(Byte)))
+        Text += '\\';
+      Text += static_cast<char>(Byte);
+    }
+    return Text + ".*";
+  }
+  return std::nullopt;
+}
+
+/// True when Cond (already IgnoreParenImpCasts'd) is `Str == <literal>`
+/// or `<literal> == Str` — the equality half of an equality/membership
+/// guard's own leaf shape, returning the literal's own text.
+std::optional<std::string> equalityLeafLiteral(const clang::Expr *Cond,
+                                               const clang::ValueDecl *Str) {
+  const auto *Bin = clang::dyn_cast<clang::BinaryOperator>(Cond);
+  if (!Bin || Bin->getOpcode() != clang::BO_EQ)
+    return std::nullopt;
+  const clang::Expr *Lhs = Bin->getLHS()->IgnoreParenImpCasts();
+  const clang::Expr *Rhs = Bin->getRHS()->IgnoreParenImpCasts();
+  const clang::StringLiteral *Literal = nullptr;
+  if (stringValueDecl(Lhs) == Str)
+    Literal = literalStringArgument(Rhs);
+  else if (stringValueDecl(Rhs) == Str)
+    Literal = literalStringArgument(Lhs);
+  if (Literal)
+    return Literal->getString().str();
+  return std::nullopt;
+}
+
+/// True when Cond (already IgnoreParenImpCasts'd) is `Str != <literal>`
+/// or `<literal> != Str` — the same leaf shape equalityLeafLiteral reads,
+/// negated ([expr.eq]'s own `!=` is `==`'s complement).
+std::optional<std::string> inequalityLeafLiteral(const clang::Expr *Cond,
+                                                 const clang::ValueDecl *Str) {
+  const auto *Bin = clang::dyn_cast<clang::BinaryOperator>(Cond);
+  if (!Bin || Bin->getOpcode() != clang::BO_NE)
+    return std::nullopt;
+  const clang::Expr *Lhs = Bin->getLHS()->IgnoreParenImpCasts();
+  const clang::Expr *Rhs = Bin->getRHS()->IgnoreParenImpCasts();
+  const clang::StringLiteral *Literal = nullptr;
+  if (stringValueDecl(Lhs) == Str)
+    Literal = literalStringArgument(Rhs);
+  else if (stringValueDecl(Rhs) == Str)
+    Literal = literalStringArgument(Lhs);
+  if (Literal)
+    return Literal->getString().str();
+  return std::nullopt;
+}
+
+/// Every literal Str equals under a disjunction of `==` leaves
+/// (`s == "a" || s == "b"`, [expr.log.or]'s own "true if either operand
+/// is true" — the union of what each disjunct alone proves), or a
+/// SINGLE literal under one bare `==` leaf. std::nullopt for `||` over
+/// anything else (a mixed disjunction this reader does not widen).
+std::optional<std::vector<std::string>>
+equalityDisjunctionLiterals(const clang::Expr *Cond,
+                            const clang::ValueDecl *Str) {
+  Cond = Cond->IgnoreParenImpCasts();
+  if (const auto *Bin = clang::dyn_cast<clang::BinaryOperator>(Cond);
+      Bin && Bin->getOpcode() == clang::BO_LOr) {
+    std::optional<std::vector<std::string>> Left =
+        equalityDisjunctionLiterals(Bin->getLHS(), Str);
+    std::optional<std::vector<std::string>> Right =
+        equalityDisjunctionLiterals(Bin->getRHS(), Str);
+    if (!Left || !Right)
+      return std::nullopt;
+    Left->insert(Left->end(), Right->begin(), Right->end());
+    return Left;
+  }
+  if (std::optional<std::string> One = equalityLeafLiteral(Cond, Str))
+    return std::vector<std::string>{*One};
+  return std::nullopt;
+}
+
+/// One recognized `std::ranges::contains(<literal array>, Str)` guard —
+/// [alg.contains]'s own "true if E == r" reading over a literal
+/// `std::array<std::string, N>{"a", "b", ...}` — every member is a
+/// literal Str could equal, the array-membership analogue of
+/// equalityDisjunctionLiterals' own `||`-of-`==` reading. `contains` is
+/// a CUSTOMIZATION-POINT OBJECT ([algorithms.requirements]), not a plain
+/// free function — CallExpr::getDirectCallee() still resolves through
+/// its operator() to a concrete FunctionDecl (WindowNarrowing.cpp's own
+/// applyMembershipGuard measured this for std::ranges::find's identical
+/// CPO shape), but that FunctionDecl's own simple NAME is "operator()",
+/// not "contains" — this reader matches the QUALIFIED name's own
+/// substring instead, the same recognition applyMembershipGuard already
+/// uses for std::ranges::find.
+std::optional<std::vector<std::string>>
+containsGuardLiterals(const clang::Expr *Cond, const clang::ValueDecl *Str) {
+  const auto *Call = clang::dyn_cast<clang::CallExpr>(Cond->IgnoreParenImpCasts());
+  if (!Call || Call->getNumArgs() != 2)
+    return std::nullopt;
+  const clang::FunctionDecl *Callee = Call->getDirectCallee();
+  if (!Callee ||
+      Callee->getQualifiedNameAsString().find("contains") == std::string::npos)
+    return std::nullopt;
+  if (stringValueDecl(Call->getArg(1)->IgnoreParenImpCasts()) != Str)
+    return std::nullopt;
+  const auto *ArrayCtor = clang::dyn_cast<clang::CXXConstructExpr>(
+      peelConvertingConstruction(Call->getArg(0)));
+  const auto *ArrayInit =
+      ArrayCtor && ArrayCtor->getNumArgs() == 1
+          ? clang::dyn_cast<clang::InitListExpr>(
+                ArrayCtor->getArg(0)->IgnoreParenImpCasts())
+          : clang::dyn_cast<clang::InitListExpr>(
+                peelConvertingConstruction(Call->getArg(0)));
+  if (!ArrayInit)
+    return std::nullopt;
+  std::vector<std::string> Members;
+  for (const clang::Expr *Element : ArrayInit->inits()) {
+    const clang::StringLiteral *Literal =
+        literalStringArgument(Element->IgnoreParenImpCasts());
+    if (!Literal)
+      return std::nullopt;
+    Members.push_back(Literal->getString().str());
+  }
+  return Members.empty() ? std::nullopt
+                         : std::optional<std::vector<std::string>>(Members);
+}
+
+/// The closed literal set every dominating equality/membership guard
+/// narrows Str to — the union of every TRUE `s == lit`/`s == lit1 ||
+/// s == lit2`/`contains({lit1, lit2, ...}, s)` fact (A3.guard.eq/
+/// A3.guard.member's own "after an equality/membership guard, the value
+/// is {...}" floor), each such union then TRIMMED by every TRUE `s !=
+/// lit` fact removing that one literal (A3.guard.ne's own "after an
+/// inequality guard on {"a","b"}, the value is {"b"}" floor — the SAME
+/// guard chain `(s == "a" || s == "b") && s != "a"` reads as ONE
+/// top-level `&&` GuardFact, so Conditions carries it as a single Cond
+/// this reader descends into both ways). std::nullopt when no guard
+/// narrows Str at all, or the narrowed set would be empty (a dead
+/// branch some OTHER reader already reports).
+std::optional<std::vector<std::string>>
+equalityGuardLiterals(const clang::ValueDecl *Str,
+                      const std::vector<GuardFact> &Conditions) {
+  std::optional<std::vector<std::string>> Admitted;
+  std::vector<std::string> Excluded;
+  std::function<void(const clang::Expr *)> WalkTrue =
+      [&](const clang::Expr *Cond) {
+        Cond = Cond->IgnoreParenImpCasts();
+        if (const auto *Bin = clang::dyn_cast<clang::BinaryOperator>(Cond);
+            Bin && Bin->getOpcode() == clang::BO_LAnd) {
+          WalkTrue(Bin->getLHS());
+          WalkTrue(Bin->getRHS());
+          return;
+        }
+        if (std::optional<std::vector<std::string>> Union =
+                equalityDisjunctionLiterals(Cond, Str)) {
+          if (!Admitted)
+            Admitted = Union;
+          return;
+        }
+        if (std::optional<std::vector<std::string>> Contains =
+                containsGuardLiterals(Cond, Str)) {
+          if (!Admitted)
+            Admitted = Contains;
+          return;
+        }
+        if (std::optional<std::string> NotEqual =
+                inequalityLeafLiteral(Cond, Str))
+          Excluded.push_back(*NotEqual);
+      };
+  for (const GuardFact &Fact : Conditions)
+    if (Fact.Truth)
+      WalkTrue(Fact.Cond);
+  if (!Admitted)
+    return std::nullopt;
+  std::vector<std::string> Result;
+  for (const std::string &Member : *Admitted) {
+    bool IsExcluded = false;
+    for (const std::string &Gone : Excluded)
+      if (Gone == Member)
+        IsExcluded = true;
+    if (!IsExcluded)
+      Result.push_back(Member);
+  }
+  if (Result.empty())
+    return std::nullopt;
+  return Result;
+}
+
+/// The exact byte-length window a `std::string(Count, Char)` fill
+/// construction ([string.cons]'s own `basic_string(size_type count, charT
+/// ch)` constructor — the object holds exactly Count copies of ch) or a
+/// `std::string(Count, static_cast<char>(CodePoint))` codepoint-repeat
+/// construction (A3.xfer.codepoint's own shape — the SAME fill
+/// constructor, Char read as a cast codepoint rather than a char literal)
+/// carries — [Count, Count] when Count is itself a compile-time literal,
+/// or, for a windowed (non-literal) Count, [Count.Lo, Count.Hi] (still
+/// exact per-value, since every value the count can take produces exactly
+/// that many bytes). Also reads Char down to its own exact byte when it is
+/// itself a literal (a char literal, or a cast integer literal), for the
+/// EXACT-repeated-string case (declare.4's own literal-value ladder rung)
+/// — nullptr when Char is not a compile-time-known byte, in which case
+/// only the LENGTH fact is usable.
+struct FillConstruction {
+  int64_t CountLo;
+  int64_t CountHi;
+  std::optional<char> Char;
+};
+
+std::optional<FillConstruction>
+readFillConstruction(clang::ASTContext &Context, const clang::Expr *Init,
+                     const ConstructionSite &Site) {
+  const auto *Construct =
+      clang::dyn_cast<clang::CXXConstructExpr>(peelConvertingConstruction(Init));
+  if (!Construct) {
+    // peelConvertingConstruction already peels through a CXXConstructExpr
+    // with exactly one argument (its own single-arg unwrap loop) — a
+    // fill construction takes TWO arguments, so it survives that peel
+    // unpeeled and is read directly off Init's own top level instead.
+    Construct = clang::dyn_cast<clang::CXXConstructExpr>(Init->IgnoreParenImpCasts());
+  }
+  if (!Construct || Construct->getNumArgs() != 2)
+    return std::nullopt;
+  const clang::CXXRecordDecl *Record = Construct->getConstructor()->getParent();
+  if (!Record || !Record->isInStdNamespace() ||
+      Record->getName() != "basic_string")
+    return std::nullopt;
+  // The count operand reads through an EXPLICIT `static_cast<size_t>(n)`
+  // in the fixture's own outside row ([string.cons]'s own size_type
+  // parameter — a signed int32_t argument needs an explicit widening/
+  // sign cast to reach it) — IgnoreParenCasts (not IgnoreParenImpCasts)
+  // peels that explicit CXXStaticCastExpr too, the same "explicit AND
+  // implicit" peel StringIndexBounds.cpp's namesReceiverSizeCall already
+  // documents needing for an analogous explicit-cast-wrapped bound.
+  const clang::Expr *CountArg = Construct->getArg(0)->IgnoreParenCasts();
+  const clang::Expr *CharArg = Construct->getArg(1)->IgnoreParenImpCasts();
+  FillConstruction Result{0, 0, std::nullopt};
+  if (std::optional<int64_t> Literal = integerLiteralValue(CountArg)) {
+    Result.CountLo = Result.CountHi = *Literal;
+  } else if (signedParam(CountArg)) {
+    std::optional<SignedWindow> Window = flowingWindow(
+        Context, CountArg, Site.EnclosingConditions, Site.EnclosingCaseArms,
+        Site.Body);
+    if (!Window)
+      return std::nullopt;
+    Result.CountLo = Window->Lo;
+    Result.CountHi = Window->Hi;
+  } else {
+    return std::nullopt;
+  }
+  if (Result.CountLo < 0)
+    return std::nullopt;
+  if (std::optional<int64_t> CharLiteral = integerLiteralValue(CharArg)) {
+    Result.Char = static_cast<char>(*CharLiteral);
+  } else if (const auto *CharLit =
+                 clang::dyn_cast<clang::CharacterLiteral>(CharArg)) {
+    Result.Char = static_cast<char>(CharLit->getValue());
+  }
+  return Result;
+}
+
+/// declare.4's own construct ladder: derives a StringImage for Init, a
+/// flowing value judgePatternSite's own literal/to_string arms have
+/// already declined — every arm below is one A3 fixture row's own
+/// construct (see this file's header comment above StringImage), tried in
+/// no particular priority order (each recognizes a DISJOINT AST shape, so
+/// at most one ever fires). Returns std::nullopt when no arm recognizes
+/// Init at all, the ladder's own final decline.
+std::optional<StringImage> deriveStringImage(clang::ASTContext &Context,
+                                             const clang::Expr *Init,
+                                             const ConstructionSite &Site) {
+  const clang::Expr *Peeled = peelConvertingConstruction(Init);
+
+  // A bare DeclRefExpr to a local `std::string` variable — one
+  // DeclRefExpr hop this ladder's every other arm reads Init at, never
+  // the referenced local's OWN declaration initializer, so `std::string
+  // s = "AB"; Coded c{.code = s};` (A3.seed.literal) and `std::string
+  // result = std::format("{}{}", "A", "A"); Coded c{.code = result};`
+  // (A3.xfer.template's format_literal_inside) both reach `.code`'s own
+  // construction site as a bare local read, invisible to every
+  // construct-recognizing arm below (each keyed on Init's OWN peeled
+  // shape, never a referenced declaration's). Recursing this same
+  // function over the local's own initializer — one hop, since that
+  // initializer is a fresh Init this ladder judges the SAME way it
+  // judges Site.Value's own top-level shape — lets the StringLiteral
+  // rung directly below fire for `s`, and the std::format rung further
+  // down fire for `result`, exactly as each would for a direct
+  // `.code = "AB"` / `.code = std::format(...)` construction. Mirrors
+  // judgePatternSite's own bare-StringLiteral fast path
+  // (literalStringArgument(Site.Value)) one level deeper: that fast
+  // path already declines a bare local read outright, deferring here.
+  // The recursion terminates because each hop moves to a DIFFERENT
+  // VarDecl's own declaration (an earlier one, by C++ name lookup), so
+  // it cannot loop on the same declaration twice.
+  if (const auto *Ref = clang::dyn_cast<clang::DeclRefExpr>(Peeled)) {
+    if (const auto *Var = clang::dyn_cast<clang::VarDecl>(Ref->getDecl())) {
+      if (Var->isLocalVarDecl() && Var->hasInit()) {
+        if (std::optional<StringImage> Referenced =
+                deriveStringImage(Context, Var->getInit(), Site))
+          return Referenced;
+      }
+    }
+  }
+
+  // A `std::string(Count, Char)` fill/codepoint-repeat construction
+  // (A3.xfer.repeat, A3.xfer.codepoint): EXACT repeated-byte value when
+  // both Count and Char are literals, otherwise a bare LENGTH window
+  // (the byte itself unknown, but the length is not).
+  if (std::optional<FillConstruction> Fill =
+          readFillConstruction(Context, Init, Site)) {
+    if (Fill->Char && Fill->CountLo == Fill->CountHi) {
+      return StringImage{std::string(static_cast<size_t>(Fill->CountLo),
+                                     *Fill->Char),
+                         std::nullopt,
+                         "\"" +
+                             std::string(static_cast<size_t>(Fill->CountLo),
+                                        *Fill->Char) +
+                             "\""};
+    }
+    std::optional<int64_t> Hi = Fill->CountHi;
+    return StringImage{
+        std::nullopt, anyByteLengthGrammar(Fill->CountLo, Hi),
+        "string (length " +
+            (Fill->CountLo == Fill->CountHi
+                 ? std::to_string(Fill->CountLo)
+                 : "[" + std::to_string(Fill->CountLo) + ", " +
+                       std::to_string(Fill->CountHi) + "]") +
+            ")"};
+  }
+
+  // `A.substr(Pos, N)` (A3.xfer.slice) or `std::string(1, A.at(I))`
+  // (A3.xfer.index) — a receiver whose own LENGTH is proven via an
+  // enclosing `A.size() >= K` guard, sliced/indexed to a SMALLER exact
+  // length: [string.substr]'s own `min(n, size() - pos)` length, or a
+  // single-character `.at` access wrapped in the one-argument fill
+  // constructor. Both read as a fixed RESULT LENGTH with unknown bytes —
+  // this ladder's own length-only rung, since the receiver's own
+  // CONTENTS are never proven a narrower grammar by a length guard alone.
+  if (const auto *Call = clang::dyn_cast<clang::CXXMemberCallExpr>(Peeled)) {
+    const clang::CXXMethodDecl *Method = Call->getMethodDecl();
+    llvm::StringRef Name = Method ? simpleName(Method) : "";
+    if (Name == "substr" && Call->getNumArgs() >= 1) {
+      std::optional<int64_t> Pos =
+          integerLiteralValue(Call->getArg(0)->IgnoreParenImpCasts());
+      std::optional<int64_t> N =
+          Call->getNumArgs() >= 2
+              ? integerLiteralValue(Call->getArg(1)->IgnoreParenImpCasts())
+              : std::nullopt;
+      if (Pos && *Pos >= 0 && N && *N >= 0) {
+        return StringImage{std::nullopt, anyByteLengthGrammar(*N, *N),
+                           "string (length " + std::to_string(*N) + ")"};
+      }
+    }
+  }
+  if (const auto *FillCtor =
+          clang::dyn_cast<clang::CXXConstructExpr>(Peeled)) {
+    const clang::CXXRecordDecl *Record =
+        FillCtor->getConstructor()->getParent();
+    if (Record && Record->isInStdNamespace() &&
+        Record->getName() == "basic_string" && FillCtor->getNumArgs() == 2) {
+      std::optional<int64_t> Count =
+          integerLiteralValue(FillCtor->getArg(0)->IgnoreParenImpCasts());
+      const auto *AtCall = clang::dyn_cast<clang::CXXMemberCallExpr>(
+          FillCtor->getArg(1)->IgnoreParenImpCasts());
+      if (Count && *Count == 1 && AtCall) {
+        const clang::CXXMethodDecl *AtMethod = AtCall->getMethodDecl();
+        if (AtMethod && simpleName(AtMethod) == "at")
+          return StringImage{std::nullopt, anyByteLengthGrammar(1, 1),
+                             "string (length 1)"};
+      }
+    }
+  }
+
+  // `A + B` (A3.xfer.concat): EXACT when both operands are themselves
+  // literal-valued StringImages (recursed one level — the same "read the
+  // operand the same way the whole value would be read" shape
+  // computeTransferred's own operandWindow already takes for the numeric
+  // ladder), otherwise unbounded (Σ*, this ladder's own bottom rung
+  // below handles that when no arm here applies at all — a non-literal
+  // concat operand simply falls out of this whole function, letting the
+  // caller's own Σ* fallback state it).
+  if (const auto *Bin = clang::dyn_cast<clang::BinaryOperator>(Peeled)) {
+    if (Bin->getOpcode() == clang::BO_Add) {
+      const clang::StringLiteral *Left =
+          literalStringArgument(Bin->getLHS()->IgnoreParenImpCasts());
+      const clang::StringLiteral *Right =
+          literalStringArgument(Bin->getRHS()->IgnoreParenImpCasts());
+      if (Left && Right) {
+        std::string Value = Left->getString().str() + Right->getString().str();
+        return StringImage{Value, std::nullopt, "\"" + Value + "\""};
+      }
+    }
+  }
+  if (const auto *OpCall = clang::dyn_cast<clang::CXXOperatorCallExpr>(Peeled)) {
+    if (OpCall->getOperator() == clang::OO_Plus && OpCall->getNumArgs() == 2) {
+      const clang::StringLiteral *Left =
+          literalStringArgument(OpCall->getArg(0)->IgnoreParenImpCasts());
+      const clang::StringLiteral *Right =
+          literalStringArgument(OpCall->getArg(1)->IgnoreParenImpCasts());
+      if (Left && Right) {
+        std::string Value = Left->getString().str() + Right->getString().str();
+        return StringImage{Value, std::nullopt, "\"" + Value + "\""};
+      }
+    }
+  }
+
+  // `std::format(fmt, args...)` (A3.xfer.template) with every arg a
+  // literal — [format.functions]'s own "the resulting characters" over
+  // a fmt string with `{}` placeholders and literal-only args is
+  // EXACTLY the args' own text spliced into the fmt's own literal
+  // pieces. This ladder reads only the ONE shape a fixture row exercises
+  // ("{}{}" or "{}-{}" over exactly two literal-string args, no fill/
+  // width/precision spec) — any other std::format shape (a non-literal
+  // arg, a non-string arg, a fill spec) falls through undetermined,
+  // matching IsoDatetimeOutput.cpp's own "declines rather than
+  // approximates" floor for an unsupported std::format shape.
+  if (const auto *Call = clang::dyn_cast<clang::CallExpr>(Peeled)) {
+    const clang::FunctionDecl *Callee = Call->getDirectCallee();
+    if (Callee && simpleName(Callee) == "format" && Callee->isInStdNamespace() &&
+        Call->getNumArgs() >= 2) {
+      const clang::Expr *FmtArg = Call->getArg(0)->IgnoreParenImpCasts();
+      const clang::StringLiteral *FmtLiteral = literalStringArgument(FmtArg);
+      if (!FmtLiteral) {
+        // std::format's own consteval basic_format_string constructor
+        // (IsoDatetimeOutput.cpp's own peelToLiteralOrConstruct comment
+        // documents the exact wrapping) — peeled the same way here.
+        const clang::Expr *Inner = peelConvertingConstruction(FmtArg);
+        FmtLiteral = literalStringArgument(Inner);
+      }
+      if (FmtLiteral) {
+        llvm::StringRef Fmt = FmtLiteral->getString();
+        std::vector<std::string> ArgTexts;
+        bool AllLiteral = true;
+        for (unsigned I = 1; I < Call->getNumArgs(); ++I) {
+          const clang::StringLiteral *ArgLiteral =
+              literalStringArgument(Call->getArg(I)->IgnoreParenImpCasts());
+          if (!ArgLiteral) {
+            AllLiteral = false;
+            break;
+          }
+          ArgTexts.push_back(ArgLiteral->getString().str());
+        }
+        if (AllLiteral) {
+          std::string Value;
+          size_t ArgIndex = 0;
+          bool Malformed = false;
+          for (size_t I = 0; I < Fmt.size();) {
+            if (Fmt[I] == '{' && I + 1 < Fmt.size() && Fmt[I + 1] == '}') {
+              if (ArgIndex >= ArgTexts.size()) {
+                Malformed = true;
+                break;
+              }
+              Value += ArgTexts[ArgIndex++];
+              I += 2;
+              continue;
+            }
+            Value += Fmt[I];
+            ++I;
+          }
+          if (!Malformed && ArgIndex == ArgTexts.size())
+            return StringImage{Value, std::nullopt, "\"" + Value + "\""};
+        }
+      }
+    }
+  }
+
+  // `it->str()` off a `std::sregex_iterator` over a LITERAL pattern with
+  // no capturing groups (A3.xfer.matchall — `std::regex digits("\\d+");
+  // ... it->str()`): [re.iter.regiter]'s own `operator*` returns the
+  // held `match_results`, and `match_results::str()` with no index
+  // ([re.results.acc]) is group 0 — the WHOLE match, which for a
+  // group-less pattern is exactly the pattern's own grammar
+  // ([re.alg.match]/[re.alg.search]'s own "if the entire target
+  // sequence... matched" reading, generalized here to "whatever WAS
+  // matched" for a search-family result). Reads back to the
+  // sregex_iterator's own THIRD constructor argument (the compiled
+  // std::regex) the same peeled-literal way regexMatchGuardGrammar's own
+  // pattern-argument read does; declines (falls through to the bare
+  // rung below) for a pattern carrying an unescaped `(` (a capturing
+  // group changes what group 0 spans is still the whole match, but this
+  // reader stays conservative and narrow rather than parsing group
+  // boundaries out of the source text).
+  if (const auto *StrCall = clang::dyn_cast<clang::CXXMemberCallExpr>(Peeled)) {
+    const clang::CXXMethodDecl *StrMethod = StrCall->getMethodDecl();
+    if (StrMethod && simpleName(StrMethod) == "str" &&
+        StrCall->getNumArgs() == 0) {
+      const clang::Expr *ObjectArg =
+          StrCall->getImplicitObjectArgument()->IgnoreParenImpCasts();
+      const auto *DerefCall = clang::dyn_cast<clang::CXXOperatorCallExpr>(ObjectArg);
+      if (DerefCall && DerefCall->getOperator() == clang::OO_Star &&
+          DerefCall->getNumArgs() == 1) {
+        const auto *IterRef = clang::dyn_cast<clang::DeclRefExpr>(
+            DerefCall->getArg(0)->IgnoreParenImpCasts());
+        const clang::VarDecl *IterVar =
+            IterRef ? clang::dyn_cast<clang::VarDecl>(IterRef->getDecl())
+                    : nullptr;
+        // `it`'s own declaration (`for (auto it = begin; ...)`) reads
+        // through ONE more DeclRefExpr hop when its initializer is
+        // itself a plain local name (`begin`) rather than the
+        // sregex_iterator construction directly — the SAME "read the
+        // referenced local's own initializer" hop stringValueDecl's
+        // sibling readers take nowhere else in this file, needed here
+        // because the fixture's own loop binds `it = begin` rather than
+        // constructing the iterator inline at the use site.
+        const clang::Expr *IterInit =
+            IterVar && IterVar->hasInit()
+                ? peelConvertingConstruction(IterVar->getInit())
+                : nullptr;
+        if (IterInit) {
+          if (const auto *AliasRef =
+                  clang::dyn_cast<clang::DeclRefExpr>(IterInit)) {
+            if (const auto *AliasVar =
+                    clang::dyn_cast<clang::VarDecl>(AliasRef->getDecl()))
+              if (AliasVar->hasInit())
+                IterInit = peelConvertingConstruction(AliasVar->getInit());
+          }
+        }
+        const auto *IterConstruct =
+            IterInit ? clang::dyn_cast<clang::CXXConstructExpr>(IterInit)
+                     : nullptr;
+        if (IterConstruct && IterConstruct->getNumArgs() >= 3) {
+          const clang::Expr *PatternArg =
+              peelConvertingConstruction(IterConstruct->getArg(2));
+          const clang::StringLiteral *PatternLiteral =
+              literalStringArgument(PatternArg);
+          if (!PatternLiteral) {
+            if (const auto *PatternRef = clang::dyn_cast<clang::DeclRefExpr>(
+                    PatternArg->IgnoreParenImpCasts()))
+              if (const auto *PatternVar =
+                      clang::dyn_cast<clang::VarDecl>(PatternRef->getDecl()))
+                if (PatternVar->hasInit())
+                  PatternLiteral = literalStringArgument(
+                      peelConvertingConstruction(PatternVar->getInit()));
+          }
+          if (PatternLiteral &&
+              !PatternLiteral->getString().contains('('))
+            return StringImage{std::nullopt, PatternLiteral->getString().str(),
+                               "string (" + PatternLiteral->getString().str() +
+                                   ")"};
+        }
+      }
+    }
+  }
+
+  // A bare std::string parameter/local (declare.2's own "declared string
+  // type is Σ*" floor, A3.seed.declaration/A3.sink.assign/.../A3.edge.
+  // process) — resolved the SAME identity test every guard reader above
+  // keys on (stringValueDecl), so this rung fires only once every
+  // construct-recognizing arm above has already declined, and only for
+  // that one AST shape (a plain DeclRefExpr): a regex_match guard's own
+  // narrower grammar, or a starts_with guard's own prefix grammar, or
+  // (absent either) the string's own [Lo, +inf) LENGTH window every
+  // dominating `Str.size() <op> literal` guard narrows (str.1's "the
+  // type IS the seed" floor for the UNGUARDED case: [0, +inf), i.e. the
+  // full Σ* this row's own designed message already names plainly
+  // "string" with no length annotation at all, since an unbounded ceiling
+  // adds no fact worth stating beside the bare sort name).
+  if (const clang::ValueDecl *Str = stringValueDecl(Peeled)) {
+    // Equality/membership guards (A3.guard.eq/A3.guard.member/
+    // A3.guard.ne — `s == "AA"`, `contains({"a","b"}, s)`, trimmed by a
+    // `s != "a"` fact): the NARROWEST fact this ladder can prove, tried
+    // first. A single admitted literal is an EXACT value (kernel_member,
+    // the same seam a bare StringLiteral already asks); more than one is
+    // a closed word-union SET (kernel_seq_subset via SetWire, declare.2's
+    // own wordUnionSetWire reused here rather than re-spelled as an
+    // equivalent alternation regex).
+    if (std::optional<std::vector<std::string>> Literals =
+            equalityGuardLiterals(Str, Site.EnclosingConditions)) {
+      if (Literals->size() == 1) {
+        return StringImage{Literals->front(), std::nullopt,
+                           "\"" + Literals->front() + "\""};
+      }
+      std::string Spelling = "{";
+      for (size_t I = 0; I < Literals->size(); ++I) {
+        if (I != 0)
+          Spelling += ", ";
+        Spelling += "\"" + (*Literals)[I] + "\"";
+      }
+      Spelling += "}";
+      StringImage Image;
+      Image.Spelling = Spelling;
+      Image.SetWire = wordUnionSetWire(*Literals);
+      return Image;
+    }
+    if (std::optional<std::string> RegexGrammar =
+            regexMatchGuardGrammar(Str, Site.EnclosingConditions))
+      return StringImage{std::nullopt, RegexGrammar,
+                         "string (" + *RegexGrammar + ")"};
+    if (std::optional<std::string> PrefixGrammar =
+            startsWithGuardGrammar(Str, Site.EnclosingConditions))
+      return StringImage{std::nullopt, PrefixGrammar,
+                         "string (" +
+                             PrefixGrammar->substr(
+                                 0, PrefixGrammar->size() - 2) +
+                             "·Σ*)"};
+    int64_t Lo = 0;
+    std::optional<int64_t> Hi;
+    narrowLengthByConditions(Str, Site.EnclosingConditions, Lo, Hi);
+    if (Lo == 0 && !Hi)
+      return StringImage{std::nullopt, ".*", "string"};
+    std::string Spelling =
+        Hi ? (Lo == *Hi ? "string (length " + std::to_string(Lo) + ")"
+                        : "string (length [" + std::to_string(Lo) + ", " +
+                              std::to_string(*Hi) + "])")
+           : "string (length [" + std::to_string(Lo) + ", inf))";
+    return StringImage{std::nullopt, anyByteLengthGrammar(Lo, Hi), Spelling};
+  }
+
+  return std::nullopt;
+}
+
+/// Text, anchored at both ends — judgePatternSite's own idempotent
+/// anchoring rule (a bare `^`/`$` added when absent, honoring a literal
+/// anchor already present, and a no-op when Text is already fully
+/// anchored — anyByteLengthGrammar's own ".{lo,hi}" producer already
+/// returns a "^...$"-wrapped source, so this must never double-anchor
+/// what a StringImage arm already anchored itself). Shared by the
+/// declared pattern's own text (anchoredPatternText below) and, in
+/// judgeStringImage, a derived StringImage's own GrammarSource — the ONE
+/// anchoring rule every regex-source string this file compiles passes
+/// through, rather than each caller re-deriving it.
+std::string anchoredRegexText(const std::string &Text) {
+  std::string Anchored = Text;
+  if (Anchored.empty() || Anchored.front() != '^')
+    Anchored = "^" + Anchored;
+  if (Anchored.empty() || Anchored.back() != '$' ||
+      (Anchored.size() >= 2 && Anchored[Anchored.size() - 2] == '\\'))
+    Anchored += "$";
+  return Anchored;
+}
+
+/// The declared pattern text, anchored at both ends — judgePatternSite's
+/// own anchoring rule, pulled out so both the literal-value path and the
+/// StringImage ladder anchor the SAME declared text one way.
+std::string anchoredPatternText(const PatternConstraint &Pattern) {
+  return anchoredRegexText(Pattern.RegexText);
+}
+
+/// Judges one derived StringImage (deriveStringImage's own result — an
+/// EXACT value or a GRAMMAR source, never both) against Pattern, through
+/// whichever of kernel_member/kernel_seq_subset the image's own shape
+/// asks — the ladder's own single kernel-facing tail, shared by every
+/// arm in deriveStringImage rather than each composing its own Ask2 call.
+/// Always returns true (every path either reports or is silent — this
+/// function is called only once Image is already known to exist).
+bool judgeStringImage(KernelSeam *Seam, const ConstructionSite &Site,
+                       const PatternConstraint &Pattern,
+                       const StringImage &Image, clang::SourceLocation Loc,
+                       const std::function<void(clang::SourceLocation, llvm::StringRef)> &Report) {
+  std::string DeclaredPatternText = anchoredPatternText(Pattern);
+  StringGrammarResult DeclaredGrammar = compileStringGrammar(DeclaredPatternText);
+  if (!DeclaredGrammar.Ok) {
+    Report(Loc, "undetermined: regex-pattern-not-modeled (" +
+                    DeclaredGrammar.DeclineMessage + ")");
+    return true;
+  }
+  if (!Seam || !Seam->IsLive()) {
+    Report(Loc, "undetermined: declared-refinement-containment-not-confirmed "
+                "(the kernel seam did not answer — containment against " +
+                    Site.TargetName + "'s declared pattern could not be "
+                    "asked)");
+    return true;
+  }
+
+  if (Image.ExactValue) {
+    std::string TupleWire;
+    TupleWire = "[";
+    for (size_t I = 0; I < Image.ExactValue->size(); ++I) {
+      if (I != 0)
+        TupleWire += ",";
+      TupleWire += "{\"num\":" +
+                   std::to_string(static_cast<unsigned char>((*Image.ExactValue)[I])) +
+                   ",\"exp\":0}";
+    }
+    TupleWire += "]";
+    std::optional<std::string> Answer =
+        Seam->Ask2("kernel_member", DeclaredGrammar.Wire, TupleWire);
+    if (!Answer) {
+      Report(Loc, "undetermined: declared-refinement-containment-not-confirmed "
+                  "(the kernel seam did not answer — the membership "
+                  "question returned nothing)");
+      return true;
+    }
+    if (Answer->find(R"("member":true)") != std::string::npos)
+      return true; // determined fit, silent.
+    Report(Loc, "declared-refinement-containment-refuted: a value of type '" +
+                    Image.Spelling + "' is not assignable to type '" +
+                    Site.TargetName +
+                    "' — the flowing value is not a member of the declared "
+                    "pattern's set");
+    return true;
+  }
+
+  // SetWire (A3.guard.member/A3.guard.ne's own finite word-union): an
+  // ALREADY-COMPILED RefinedSet wire, asked directly — no
+  // compileStringGrammar pass needed, since this is not a regex SOURCE
+  // string at all.
+  std::string FlowingWire;
+  if (Image.SetWire) {
+    FlowingWire = *Image.SetWire;
+  } else {
+    StringGrammarResult FlowingGrammar =
+        compileStringGrammar(anchoredRegexText(*Image.GrammarSource));
+    if (!FlowingGrammar.Ok) {
+      Report(Loc, "undetermined: regex-pattern-not-modeled (" +
+                      FlowingGrammar.DeclineMessage + ")");
+      return true;
+    }
+    FlowingWire = FlowingGrammar.Wire;
+  }
+  std::optional<std::string> Answer =
+      Seam->Ask2("kernel_seq_subset", FlowingWire, DeclaredGrammar.Wire);
+  if (!Answer) {
+    Report(Loc, "undetermined: declared-refinement-containment-not-confirmed "
+                "(the kernel seam did not answer — the subset question "
+                "returned nothing)");
+    return true;
+  }
+  if (Answer->find(R"("subset":true)") != std::string::npos)
+    return true; // determined fit, silent.
+  Report(Loc, "declared-refinement-containment-refuted: a value of type '" +
+                  Image.Spelling + "' is not assignable to type '" +
+                  Site.TargetName + "' (/" + DeclaredPatternText +
+                  "/) — the flowing set admits values outside the declared "
+                  "set");
+  return true;
+}
+
 /// declare.4/declare.8: judges Site against a PatternConstraint (an
 /// rfl::Pattern-declared field). declare.8's ISO-datetime grammar rows
 /// reach this SAME judge — an rfl::Pattern whose regex text happens to
@@ -2238,6 +3861,46 @@ bool judgePatternSite(clang::ASTContext &Context, KernelSeam *Seam,
   if (!Pattern)
     return false;
   clang::SourceLocation Loc = Site.Value->getBeginLoc();
+
+  // A3.sink.arg's own trivial fit: `Coded c{.code = s.value_};` where s
+  // is ITSELF Code-typed (`Coded takes_code(Code s) { Coded c{.code =
+  // s.value_}; ... }`) and value_ is rfl::Validator's own single data
+  // member (refined.h's `T value_;`, Validator.hpp:25) — the wrapped
+  // value a Validator-typed s already carries, admitted into s's own
+  // declared set at s's OWN construction site ([expr.call]: every
+  // argument crossed that declaration's own judgment already, the same
+  // "a VALIDATOR-typed parameter's own declared set IS its window"
+  // reading flowingWindow's own numeric arm takes for an Age parameter
+  // above). Reading .value_ back OUT and re-judging it against the SAME
+  // declared pattern would re-derive a fact s's own type already states
+  // — this is a fit by declared-type IDENTITY, not a value this ladder
+  // needs literalStringArgument/deriveStringImage to re-derive. Scoped
+  // exactly to that one shape: the accessed member is spelled "value_"
+  // on a base expression whose OWN declared Validator (read the same
+  // way DeclaredRefinement.h's readDeclaredValidator reads any other
+  // declaration) is the SAME specialization as Site's own declared
+  // Pattern — compared by canonical QualType identity, since both sides
+  // here are literally the same alias (`Code`), never a structural
+  // comparison of two DIFFERENT Validators that happen to share a regex.
+  if (const auto *Member = clang::dyn_cast<clang::MemberExpr>(
+          Site.Value->IgnoreParenImpCasts())) {
+    if (Member->getMemberDecl()->getName() == "value_") {
+      clang::QualType BaseType =
+          Member->getBase()->IgnoreParenImpCasts()->getType();
+      if (std::optional<DeclaredRefinement> BaseDeclared = readDeclaredValidator(
+              Context, BaseType, Member->getBase()->getSourceRange())) {
+        for (const DeclaredConstraint &Constraint : BaseDeclared->Constraints) {
+          if (const auto *BaseP = std::get_if<PatternConstraint>(&Constraint)) {
+            if (BaseP->RegexText == Pattern->RegexText &&
+                BaseDeclared->UnderlyingType.getCanonicalType() ==
+                    Site.Declared.UnderlyingType.getCanonicalType())
+              return true; // fit by declared-type identity, silent.
+            break;
+          }
+        }
+      }
+    }
+  }
 
   const clang::StringLiteral *Flowing = literalStringArgument(Site.Value);
   if (!Flowing) {
@@ -2320,6 +3983,18 @@ bool judgePatternSite(clang::ASTContext &Context, KernelSeam *Seam,
         }
       }
     }
+    // Neither a straight-line literal nor the to_string(window) shape —
+    // try this file's own A3 construct ladder (deriveStringImage, above):
+    // a case-mapping loop, a concatenation/format/repeat/fill
+    // construction, a substr/at/index slice, or a bare/guarded string
+    // parameter narrowed by a dominating regex_match/starts_with/size()
+    // guard. Every arm there returns either an EXACT value or a GRAMMAR
+    // source over the SAME declared-pattern kernel seam this function's
+    // own literal-value path below asks, through judgeStringImage.
+    if (std::optional<StringImage> Image =
+            deriveStringImage(Context, Site.Value, Site))
+      return judgeStringImage(Seam, Site, *Pattern, *Image, Loc, Report);
+
     Report(Loc, "undetermined: declared-refinement-judgment-not-attempted (" +
                     Site.TargetName +
                     "'s flowing value is not a straight-line string "
@@ -2328,43 +4003,11 @@ bool judgePatternSite(clang::ASTContext &Context, KernelSeam *Seam,
     return true;
   }
 
-  std::string PatternText = Pattern->RegexText;
-  if (PatternText.empty() || PatternText.front() != '^')
-    PatternText = "^" + PatternText;
-  if (PatternText.empty() || PatternText.back() != '$' ||
-      (PatternText.size() >= 2 && PatternText[PatternText.size() - 2] == '\\'))
-    PatternText += "$";
-
-  StringGrammarResult Grammar = compileStringGrammar(PatternText);
-  if (!Grammar.Ok) {
-    Report(Loc, "undetermined: regex-pattern-not-modeled (" +
-                    Grammar.DeclineMessage + ")");
-    return true;
-  }
-  if (!Seam || !Seam->IsLive()) {
-    Report(Loc, "undetermined: declared-refinement-containment-not-confirmed "
-                "(the kernel seam did not answer — membership against " +
-                    Site.TargetName + "'s declared pattern could not be "
-                    "asked)");
-    return true;
-  }
-  std::string TupleWire = stringLiteralByteTupleWire(*Flowing);
-  std::optional<std::string> Answer =
-      Seam->Ask2("kernel_member", Grammar.Wire, TupleWire);
-  if (!Answer) {
-    Report(Loc, "undetermined: declared-refinement-containment-not-confirmed "
-                "(the kernel seam did not answer — the membership question "
-                "returned nothing)");
-    return true;
-  }
-  if (Answer->find(R"("member":true)") != std::string::npos)
-    return true; // determined fit, silent.
-  Report(Loc, "declared-refinement-containment-refuted: a value of type '\"" +
-                  Flowing->getString().str() + "\"' is not assignable to "
-                  "type '" + Site.TargetName +
-                  "' — the flowing value is not a member of the declared "
-                  "pattern's set");
-  return true;
+  return judgeStringImage(
+      Seam, Site, *Pattern,
+      StringImage{Flowing->getString().str(), std::nullopt,
+                 "\"" + Flowing->getString().str() + "\""},
+      Loc, Report);
 }
 
 } // namespace

@@ -9,10 +9,14 @@
 #include "LocalEscape.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
+#include "clang/AST/DeclCXX.h"
 #include "clang/AST/Expr.h"
+#include "clang/AST/ExprCXX.h"
+#include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/AST/Stmt.h"
 #include "clang/AST/Type.h"
 #include "clang/Basic/SourceManager.h"
+#include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Casting.h"
 #include <optional>
 #include <string>
@@ -115,13 +119,35 @@ pointerCarriesAddressOfAtUse(const clang::CompoundStmt &Body,
 }
 
 /// One recognized return site: either a decided fire (Target names the
-/// escaping local/parameter) or a named decline (Construct names the
-/// unread escape shape, Target is nullptr).
+/// escaping local/parameter, using the generic "automatic storage"
+/// wording unless Message is set) or a named decline (Construct names
+/// the unread escape shape, Target is nullptr). Message, when set,
+/// overrides the generic fire wording entirely (Shape 7's own iterator-
+/// into-local-container fire names the CONTAINER by kind, the same
+/// "not the generic wording" need the block-scope escape's own
+/// IsView/ContainerWord split has).
 struct ReturnFinding {
   clang::SourceLocation Loc;
   const clang::ValueDecl *Target = nullptr;
   const char *DeclinedConstruct = nullptr;
+  std::string Message;
 };
+
+/// The bare container word this unit's own message names for T's
+/// canonical record — "vector" for std::vector, the only container
+/// word this unit currently reads (over both the block-scope escape's
+/// own std::span-construction shape and Shape 7's own iterator-return
+/// shape below). Any other class-typed argument falls through to
+/// empty: callers read an empty word as "not a recognized container,"
+/// the same "unread shape reports nothing new" posture the rest of
+/// this unit takes for a construct beyond its own named list.
+llvm::StringRef containerWordFor(const clang::CXXRecordDecl *Record) {
+  if (!Record)
+    return llvm::StringRef();
+  if (Record->getQualifiedNameAsString() == "std::vector")
+    return "vector";
+  return llvm::StringRef();
+}
 
 /// True when Callee is a call expression whose argument list contains a
 /// straight-line `&Name` naming one of Function's own locals/params —
@@ -136,6 +162,48 @@ bool callArgumentTakesLocalAddress(const clang::CallExpr *Call,
       return true;
   }
   return false;
+}
+
+/// True when Call is `Receiver.begin()`/`.end()`/`.rbegin()`/`.rend()`/
+/// `.cbegin()`/`.cend()` — a member call by one of the six ordinary
+/// [container.requirements] iterator-producing method names, matched by
+/// identifier the same way LockDiscipline.cpp's own
+/// plainMethodCallReceiver reads "lock"/"unlock"/"try_lock" — whose
+/// implicit object argument is a local, own-automatic-storage container
+/// this function declares directly (designatesOwnAutomaticStorage).
+/// [container.requirements.general]'s own iterator contract ties every
+/// iterator's validity to its underlying container's own storage; once
+/// that container's storage ends ([basic.stc.auto]), an iterator into
+/// it designates ended storage the identical way a returned pointer
+/// into a local does — Shape 4a's own decided fire, checked BEFORE
+/// Shape 5's generic unmodeled-call decline (a CXXMemberCallExpr IS-A
+/// CallExpr, so Shape 5 would otherwise intercept this exact shape
+/// under its own less specific "call" decline).
+const clang::ValueDecl *
+iteratorIntoOwnContainerTarget(const clang::Expr *Operand,
+                                const clang::FunctionDecl *Function) {
+  const auto *Call =
+      clang::dyn_cast<clang::CXXMemberCallExpr>(Operand);
+  if (!Call)
+    return nullptr;
+  const clang::CXXMethodDecl *Method = Call->getMethodDecl();
+  if (!Method || !Method->getIdentifier())
+    return nullptr;
+  static const llvm::StringRef IteratorMethods[] = {
+      "begin", "end", "rbegin", "rend", "cbegin", "cend"};
+  bool Recognized = false;
+  for (llvm::StringRef Name : IteratorMethods)
+    if (Method->getIdentifier()->getName() == Name)
+      Recognized = true;
+  if (!Recognized)
+    return nullptr;
+  const clang::Expr *Base =
+      Call->getImplicitObjectArgument()->IgnoreParenImpCasts();
+  const clang::DeclRefExpr *Ref = asDeclRef(Base);
+  if (!Ref)
+    return nullptr;
+  const clang::ValueDecl *Target = Ref->getDecl();
+  return designatesOwnAutomaticStorage(Target, Function) ? Target : nullptr;
 }
 
 /// Reads one ReturnStmt's operand, either determining a fire/no-fire
@@ -206,6 +274,27 @@ std::optional<ReturnFinding> readReturn(const clang::ReturnStmt *Ret,
     return std::nullopt;
   }
 
+  // Shape 4a: `return v.begin();` (or .end()/.rbegin()/.rend()/.cbegin()/
+  // .cend()) — an iterator into a local container this function
+  // declares directly. Checked BEFORE Shape 5's generic CallExpr
+  // decline: a CXXMemberCallExpr is itself a CallExpr, so Shape 5 would
+  // otherwise claim this exact site under its own less specific "call"
+  // decline rather than this shape's own decided fire.
+  if (const clang::ValueDecl *Target =
+          iteratorIntoOwnContainerTarget(Operand, Function)) {
+    llvm::StringRef ContainerWord = containerWordFor(
+        Target->getType().getCanonicalType()->getAsCXXRecordDecl());
+    if (!ContainerWord.empty()) {
+      ReturnFinding Finding;
+      Finding.Loc = Loc;
+      Finding.Message =
+          "local-escape: the returned iterator designates the storage "
+          "of a " +
+          ContainerWord.str() + " whose lifetime ends at return";
+      return Finding;
+    }
+  }
+
   // Shape 5 (decline): the address of a local handed to an unmodeled
   // call whose result is what gets returned — `return escape(&local);`
   // — this unit cannot read what the callee does with that address.
@@ -241,6 +330,288 @@ std::optional<ReturnFinding> readReturn(const clang::ReturnStmt *Ret,
   return std::nullopt;
 }
 
+/// True when Init is a construction call taking Inner's own local
+/// DIRECTLY as its sole argument — `std::span<T>(v)`, the VIEW-seeding
+/// shape a std::span/std::string_view construction takes over a
+/// container/string local, as opposed to innerBlockTarget's own
+/// `&Name`/`Name` address/reference shapes. Reads a CXXConstructExpr
+/// (the ordinary direct-init shape a functional-style cast like
+/// `std::span<int32_t>(v)` produces) or, defensively, a bare CallExpr
+/// (a factory-function spelling this construct's fixture does not use
+/// but a sibling recognizer elsewhere in this unit already treats as an
+/// equally valid single-argument wrapper shape). Returns the wrapped
+/// argument's own named ValueDecl, or nullptr when Init does not carry
+/// exactly one argument that peels to a bare DeclRefExpr.
+const clang::ValueDecl *viewConstructionTarget(const clang::Expr *Init) {
+  Init = Init->IgnoreParenImpCasts();
+  // `std::span<int32_t>(v)` — a functional-style cast-to-construct
+  // notation — wraps its own CXXConstructExpr in a
+  // CXXFunctionalCastExpr; IgnoreParenImpCasts (implicit casts and
+  // parens only) does not strip this EXPLICIT cast node, so it is
+  // peeled here explicitly before the CXXConstructExpr check below.
+  if (const auto *Functional =
+          clang::dyn_cast<clang::CXXFunctionalCastExpr>(Init))
+    Init = Functional->getSubExpr()->IgnoreParenImpCasts();
+  const clang::Expr *Arg = nullptr;
+  if (const auto *Construct = clang::dyn_cast<clang::CXXConstructExpr>(Init)) {
+    if (Construct->getNumArgs() != 1)
+      return nullptr;
+    Arg = Construct->getArg(0);
+  } else if (const auto *Call = clang::dyn_cast<clang::CallExpr>(Init)) {
+    if (Call->getNumArgs() != 1)
+      return nullptr;
+    Arg = Call->getArg(0);
+  } else {
+    return nullptr;
+  }
+  const clang::DeclRefExpr *Ref = asDeclRef(Arg->IgnoreParenImpCasts());
+  return Ref ? Ref->getDecl() : nullptr;
+}
+
+/// One recognized block-scope-escape SEED: the wrapped ValueDecl, and
+/// whether it was recognized through the view-construction shape
+/// (viewConstructionTarget) rather than the plain address/reference
+/// shapes — the two report different message wording below (a view
+/// names the CONTAINER's own storage; a raw pointer/reference names its
+/// own "automatic storage" generically).
+struct InnerBlockSeed {
+  const clang::ValueDecl *Target = nullptr;
+  bool IsView = false;
+  llvm::StringRef ContainerWord;
+};
+
+/// True when Init (an outer-scope pointer/reference local's own
+/// initializer or a plain assignment's RHS) is `&Name`/`Name` naming a
+/// ValueDecl declared INSIDE Inner — the block-scope escape's own
+/// seed shape: `p = &x;`/`r = x;` where x is Inner's own local, not a
+/// name from any enclosing scope. Reads the address-of shape
+/// (addressOfTarget) for a pointer target and a bare DeclRefExpr for a
+/// reference target (a reference binds its operand directly, no `&`
+/// written), mirroring readReturn's own Shape 1 vs. Shape 2 split. A
+/// third shape, viewConstructionTarget, reads a std::span/view
+/// CONSTRUCTED directly from Inner's own local (`s = std::span<T>(v);`)
+/// — the same dangling-alias fact, just seeded through a constructor
+/// call rather than `&`/a bare name.
+std::optional<InnerBlockSeed> innerBlockTarget(const clang::Expr *Init,
+                                                const clang::CompoundStmt *Inner) {
+  const clang::ValueDecl *Target = addressOfTarget(Init);
+  bool IsView = false;
+  llvm::StringRef ContainerWord;
+  if (!Target) {
+    if (const clang::DeclRefExpr *Ref = asDeclRef(Init))
+      Target = Ref->getDecl();
+  }
+  if (!Target) {
+    Target = viewConstructionTarget(Init);
+    IsView = Target != nullptr;
+    if (Target)
+      ContainerWord = containerWordFor(
+          Target->getType().getCanonicalType()->getAsCXXRecordDecl());
+  }
+  if (!Target)
+    return std::nullopt;
+  const auto *TargetVar = clang::dyn_cast<clang::VarDecl>(Target);
+  if (!TargetVar || !TargetVar->isLocalVarDecl())
+    return std::nullopt;
+  for (const clang::Stmt *S : Inner->body())
+    if (const auto *DS = clang::dyn_cast<clang::DeclStmt>(S))
+      for (const clang::Decl *D : DS->decls())
+        if (D == TargetVar)
+          return InnerBlockSeed{Target, IsView, ContainerWord};
+  return std::nullopt;
+}
+
+/// True when S, anywhere inside it, dereferences or member-accesses
+/// Var (`*p`, `p->x`, `p.x` for a reference) — the same read shape
+/// UninitializedRead.cpp's RefCollector-style walk uses, restricted
+/// here to the two positions that actually read THROUGH the
+/// pointer/reference rather than merely naming it. Returns the first
+/// such DeclRefExpr's own location, or nullopt.
+class ThroughUseVisitor
+    : public clang::RecursiveASTVisitor<ThroughUseVisitor> {
+public:
+  explicit ThroughUseVisitor(const clang::ValueDecl &Var) : Var(Var) {}
+  bool VisitUnaryOperator(clang::UnaryOperator *UO) {
+    if (UO->getOpcode() != clang::UO_Deref)
+      return true;
+    if (const clang::DeclRefExpr *Ref = asDeclRef(UO->getSubExpr()))
+      if (Ref->getDecl() == &Var)
+        Loc = UO->getBeginLoc();
+    return !Loc.isValid();
+  }
+  bool VisitMemberExpr(clang::MemberExpr *ME) {
+    const clang::Expr *Base = ME->getBase()->IgnoreParenImpCasts();
+    if (const clang::DeclRefExpr *Ref = asDeclRef(Base))
+      if (Ref->getDecl() == &Var)
+        Loc = ME->getBeginLoc();
+    return !Loc.isValid();
+  }
+  /// `s[0]` on a std::span (or any class type with an overloaded
+  /// operator[]/operator*/operator->) desugars to a CXXOperatorCallExpr
+  /// whose first argument is the receiver — the same "reads THROUGH
+  /// Var" fact VisitUnaryOperator's UO_Deref reads for a raw pointer,
+  /// restated for a class-typed view's own subscript/dereference
+  /// operator (C5.scope's own `s[0]` read of a std::span).
+  bool VisitCXXOperatorCallExpr(clang::CXXOperatorCallExpr *Call) {
+    if (Call->getOperator() != clang::OO_Subscript &&
+        Call->getOperator() != clang::OO_Star &&
+        Call->getOperator() != clang::OO_Arrow)
+      return true;
+    if (Call->getNumArgs() < 1)
+      return true;
+    if (const clang::DeclRefExpr *Ref =
+            asDeclRef(Call->getArg(0)->IgnoreParenImpCasts()))
+      if (Ref->getDecl() == &Var)
+        Loc = Call->getBeginLoc();
+    return !Loc.isValid();
+  }
+  clang::SourceLocation Loc;
+
+private:
+  const clang::ValueDecl &Var;
+};
+
+std::optional<clang::SourceLocation> firstThroughUse(const clang::Stmt *S,
+                                                       const clang::ValueDecl &Var) {
+  ThroughUseVisitor Visitor(Var);
+  Visitor.TraverseStmt(const_cast<clang::Stmt *>(S));
+  if (Visitor.Loc.isValid())
+    return Visitor.Loc;
+  return std::nullopt;
+}
+
+/// One block-scope escape: an outer-scope pointer/reference local
+/// (Var, declared with no initializer directly in Body's own top-level
+/// statement list) assigned `&innerLocal`/`innerLocal` inside a nested
+/// CompoundStmt also at Body's top level — innerLocal itself declared
+/// in that SAME nested block — and then read (dereferenced or
+/// member-accessed) at a later top-level statement of Body, after the
+/// nested block has closed. [basic.stc.auto] (basic.tex line
+/// 4449-4462): "The storage for such variables lasts until the block
+/// in which they are created exits" — innerLocal's own storage has
+/// already ended by the time Var is read outside that block, the same
+/// dangling-alias fact readReturn's function-return shapes state, just
+/// scoped to an inner block's close rather than the function's own
+/// return.
+///
+/// Scope, mirroring readReturn's own straight-line cut: ONE nested
+/// block, assigned to directly (no further indirection), read at a
+/// plain top-level statement of Body (no further nested if/loop on the
+/// read side). A local this walk cannot place both a target and a
+/// later through-use for is not reported at all — the same
+/// "unread shape reports nothing" posture the rest of this unit takes.
+struct BlockScopeFinding {
+  clang::SourceLocation Loc;
+  const clang::ValueDecl *Var = nullptr;
+  bool IsView = false;
+  llvm::StringRef ContainerWord;
+};
+
+/// True when S is a plain `Name = RHS;` assignment — a
+/// BinaryOperator(BO_Assign) whose LHS peels to a DeclRefExpr. Returns
+/// the assigned ValueDecl and the RHS expression; nullptr/nullptr for
+/// any other statement shape. Unlike UninitializedRead.cpp's
+/// isPlainAssignmentToVar, this reads the LHS's OWN identity rather
+/// than testing it against one fixed Var, since findBlockScopeEscape
+/// does not know which outer local it is looking for until it sees
+/// this assignment.
+const clang::ValueDecl *plainAssignmentTarget(const clang::Stmt *S,
+                                               const clang::Expr **RHSOut) {
+  const auto *E = clang::dyn_cast<clang::Expr>(S);
+  if (!E)
+    return nullptr;
+  E = E->IgnoreParenImpCasts();
+  if (const auto *BO = clang::dyn_cast<clang::BinaryOperator>(E)) {
+    if (BO->getOpcode() != clang::BO_Assign)
+      return nullptr;
+    const clang::DeclRefExpr *LHSRef = asDeclRef(BO->getLHS());
+    if (!LHSRef)
+      return nullptr;
+    *RHSOut = BO->getRHS();
+    return LHSRef->getDecl();
+  }
+  // A class-typed `s = expr;` (std::span, e.g.) is a
+  // CXXOperatorCallExpr for operator= whose first argument is the
+  // target — the same dual BinaryOperator/CXXOperatorCallExpr shape
+  // UninitializedRead.cpp's own isPlainAssignmentToVar reads for the
+  // identical distinction (a class-typed assignment statement is never
+  // a plain BinaryOperator).
+  if (const auto *Op = clang::dyn_cast<clang::CXXOperatorCallExpr>(E)) {
+    if (Op->getOperator() != clang::OO_Equal || Op->getNumArgs() != 2)
+      return nullptr;
+    const clang::DeclRefExpr *LHSRef =
+        asDeclRef(Op->getArg(0)->IgnoreParenImpCasts());
+    if (!LHSRef)
+      return nullptr;
+    *RHSOut = Op->getArg(1);
+    return LHSRef->getDecl();
+  }
+  return nullptr;
+}
+
+/// True when OuterLocal is declared directly in Body's own top-level
+/// statement list, at a position BEFORE Inner — the lexical-nesting
+/// fact this construct actually needs (a Decl-tree DeclContext
+/// question is the wrong axis: a block-scope local's DeclContext is
+/// still the enclosing FunctionDecl, not its own CompoundStmt).
+bool declaredBeforeInnerBlock(const clang::CompoundStmt &Body,
+                              const clang::CompoundStmt *Inner,
+                              const clang::VarDecl *OuterLocal) {
+  for (const clang::Stmt *OuterS : Body.body()) {
+    if (OuterS == Inner)
+      return false;
+    if (const auto *DS = clang::dyn_cast<clang::DeclStmt>(OuterS))
+      for (const clang::Decl *D : DS->decls())
+        if (D == OuterLocal)
+          return true;
+  }
+  return false;
+}
+
+std::optional<BlockScopeFinding> findBlockScopeEscape(
+    const clang::CompoundStmt &Body) {
+  for (const clang::Stmt *S : Body.body()) {
+    const auto *Inner = clang::dyn_cast<clang::CompoundStmt>(S);
+    if (!Inner)
+      continue;
+
+    // Every outer-scope pointer/reference local this nested block's own
+    // top-level assignment sets to one of the block's own locals.
+    for (const clang::Stmt *InnerS : Inner->body()) {
+      const clang::Expr *RHS = nullptr;
+      const clang::ValueDecl *OuterVar = plainAssignmentTarget(InnerS, &RHS);
+      if (!OuterVar)
+        continue;
+      const auto *OuterLocal = clang::dyn_cast<clang::VarDecl>(OuterVar);
+      if (!OuterLocal || !OuterLocal->isLocalVarDecl())
+        continue;
+      if (!declaredBeforeInnerBlock(Body, Inner, OuterLocal))
+        continue;
+
+      std::optional<InnerBlockSeed> Seed =
+          innerBlockTarget(RHS->IgnoreParenImpCasts(), Inner);
+      if (!Seed)
+        continue;
+
+      // A later top-level statement of Body (after Inner) that reads
+      // through OuterVar.
+      bool PastInner = false;
+      for (const clang::Stmt *OuterS : Body.body()) {
+        if (!PastInner) {
+          if (OuterS == Inner)
+            PastInner = true;
+          continue;
+        }
+        if (std::optional<clang::SourceLocation> Loc =
+                firstThroughUse(OuterS, *OuterVar))
+          return BlockScopeFinding{*Loc, OuterVar, Seed->IsView,
+                                   Seed->ContainerWord};
+      }
+    }
+  }
+  return std::nullopt;
+}
+
 } // namespace
 
 void checkLocalEscapes(
@@ -253,6 +624,33 @@ void checkLocalEscapes(
       clang::dyn_cast<clang::CompoundStmt>(Function->getBody());
   if (!Body)
     return;
+
+  // The block-scope escape: an outer local assigned a nested block's
+  // own local's address/reference, read after that block closes. Read
+  // first and reported at most once per function (the same
+  // single-finding-per-walk granularity findBlockScopeEscape's own
+  // scope comment states) — a straight-line construct entirely
+  // separate from the return-escape shapes readReturn covers below, so
+  // checking it first does not shadow any return-site finding.
+  if (std::optional<BlockScopeFinding> Finding = findBlockScopeEscape(*Body)) {
+    if (Finding->IsView && !Finding->ContainerWord.empty()) {
+      // A view (std::span, e.g.) constructed directly from the inner
+      // block's own container: the dangling fact is about the
+      // CONTAINER's storage, not the view local's own (the view local
+      // itself is outer-scope automatic storage that has not ended) —
+      // C5.scope's own wording names the wrapped container by kind.
+      Report(Finding->Loc,
+             "local-escape: " + Finding->Var->getNameAsString() +
+                 " designates the storage of a " +
+                 Finding->ContainerWord.str() +
+                 " whose lifetime ended at the enclosing block's close");
+    } else {
+      Report(Finding->Loc,
+             "local-escape: " + Finding->Var->getNameAsString() +
+                 " designates automatic storage that ended at the "
+                 "enclosing block's close");
+    }
+  }
 
   for (const clang::Stmt *S : Body->body()) {
     const auto *Ret = clang::dyn_cast<clang::ReturnStmt>(S);
@@ -268,6 +666,14 @@ void checkLocalEscapes(
           std::string("undetermined: escape-through-") +
           Finding->DeclinedConstruct + "-not-derived";
       Report(Finding->Loc, Message);
+      continue;
+    }
+
+    if (!Finding->Message.empty()) {
+      // Shape 4a's own iterator-into-container fire: a distinct message
+      // naming the wrapped container by kind, not the generic
+      // pointer/reference wording below.
+      Report(Finding->Loc, Finding->Message);
       continue;
     }
 

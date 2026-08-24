@@ -57,6 +57,7 @@ add_clang_library(clangTidyRefinedModule STATIC
   Powers.cpp
   IntegralCongruence.cpp
   DeclaredJudgment.cpp
+  RelationalFacts.cpp
   StatementWalk.cpp
   CallResultWindow.cpp
   FunctionValueRecognition.cpp

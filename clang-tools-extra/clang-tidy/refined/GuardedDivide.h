@@ -39,9 +39,13 @@ class KernelSeam;
 /// Report(Loc, Message) is called once per integer division whose
 /// divisor resolves to a ParmVarDecl of a fixed-width signed integer
 /// type, but ONLY when the division is undetermined — a dominating
-/// `if (divisor == 0) { return ...; }` guard proven (via Seam) to
-/// exclude 0 from the divisor's window emits no diagnostic, mirroring
-/// RefinedCheck::checkBandPremises' satisfied-premise shape.
+/// `if (divisor == 0) { return ...; }` OR `if (divisor == 0) { throw
+/// ...; }` guard (E1.branch.cpp's own guarded_zero_check row —
+/// [except.throw]: a thrown branch never falls through to the
+/// continuation either, the same "this arm never reaches here" premise
+/// an early return discharges) proven (via Seam) to exclude 0 from the
+/// divisor's window emits no diagnostic, mirroring RefinedCheck::
+/// checkBandPremises' satisfied-premise shape.
 /// Loc is the division expression's own getBeginLoc(), so the
 /// diagnostic attributes to the division site rather than printing
 /// bare. Message names the blocking construct:

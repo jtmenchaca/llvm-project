@@ -13,6 +13,7 @@
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/Expr.h"
+#include "clang/AST/ExprCXX.h"
 #include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/AST/Stmt.h"
 #include "clang/AST/Type.h"
@@ -22,6 +23,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace clang::tidy::refined {
@@ -54,37 +56,52 @@ bool isUnitIncrement(const clang::Stmt *Inc, const clang::VarDecl *Counter) {
   return Ref && Ref->getDecl() == Counter;
 }
 
-/// Reads For's head as a CountedHead, or declines. The init must be a
-/// single-declarator `T i = <int literal>;`; the condition `i <op>
-/// <bound>` (either spelling, `i < n` or `n > i`) against the SAME
-/// counter; the increment exactly `++i`/`i++`.
-std::optional<CountedHead> countedHeadOf(const clang::ForStmt *For) {
-  const auto *InitDecl = clang::dyn_cast_or_null<clang::DeclStmt>(For->getInit());
-  if (!InitDecl || !InitDecl->isSingleDecl())
-    return std::nullopt;
-  const auto *Counter = clang::dyn_cast<clang::VarDecl>(InitDecl->getSingleDecl());
-  if (!Counter || !Counter->hasInit())
-    return std::nullopt;
-  std::optional<int64_t> Start =
-      integerLiteralValue(Counter->getInit()->IgnoreParenImpCasts());
-  if (!Start)
-    return std::nullopt;
-  if (!signedIntegerWindow(Counter->getASTContext(), Counter->getType()))
-    return std::nullopt;
-  if (!For->getCond())
-    return std::nullopt;
+/// True for a counter type this unit can walk: a fixed-width SIGNED
+/// integer whose declared window signedIntegerWindow reads (unchanged
+/// from before), OR any width UNSIGNED integer type (`size_t`
+/// included, whatever its own width). The unsigned admission is safe
+/// at any width because counterWindowInBody (below) never reads the
+/// counter's own declared-type window numerically — the counter's
+/// actual [Start, Hi] comes from Head.Start (an int literal) and the
+/// BOUND's own window, never from this type's full representable
+/// range. signedIntegerWindow's own Width>63 refusal exists to keep
+/// an UNSIGNED window's own Hi (2^Width−1) inside int64 — a bound this
+/// unit does not need here, so it is not asked. A signed counter still
+/// goes through signedIntegerWindow unchanged (its own Lo can be
+/// negative, which the loop's own [Start, Hi] already states exactly
+/// via Head.Start, so no numeric use of the gate's own window differs
+/// for the signed arm either — the gate stays for the signed arm only
+/// because a non-representable-width signed type has no sound Start
+/// interpretation to begin with, [basic.fundamental]).
+bool isCountableCounterType(clang::ASTContext &Context, clang::QualType T) {
+  T = T.getCanonicalType();
+  if (T->isUnsignedIntegerType())
+    return true;
+  return signedIntegerWindow(Context, T).has_value();
+}
 
-  const auto *CondBin = clang::dyn_cast_or_null<clang::BinaryOperator>(
-      For->getCond()->IgnoreParenImpCasts());
-  if (!CondBin)
+/// One `i <op> <bound>` leaf's own reading against Counter — either
+/// spelling (`i < n` or `n > i`), the SAME normalize-then-check
+/// countedHeadOf's own condition reading always performed, factored
+/// out so it can be applied to EVERY conjunct of an `&&` chain
+/// (below) rather than only the loop's whole top-level condition.
+/// Returns the bound expression and the opcode normalized to `i <op>
+/// bound` form, or nothing when Leaf is not shaped this way at all
+/// (declines silently — the caller decides whether an unread conjunct
+/// blocks the whole head or is simply not used to narrow).
+std::optional<std::pair<clang::BinaryOperatorKind, const clang::Expr *>>
+counterComparisonLeaf(const clang::Expr *Leaf, const clang::VarDecl *Counter) {
+  const auto *Bin = clang::dyn_cast<clang::BinaryOperator>(
+      Leaf->IgnoreParenImpCasts());
+  if (!Bin)
     return std::nullopt;
-  const clang::Expr *LHS = CondBin->getLHS()->IgnoreParenImpCasts();
-  const clang::Expr *RHS = CondBin->getRHS()->IgnoreParenImpCasts();
+  const clang::Expr *LHS = Bin->getLHS()->IgnoreParenImpCasts();
+  const clang::Expr *RHS = Bin->getRHS()->IgnoreParenImpCasts();
   auto isCounterRef = [&](const clang::Expr *E) {
     const auto *Ref = clang::dyn_cast<clang::DeclRefExpr>(E);
     return Ref && Ref->getDecl() == Counter;
   };
-  clang::BinaryOperatorKind Op = CondBin->getOpcode();
+  clang::BinaryOperatorKind Op = Bin->getOpcode();
   const clang::Expr *Bound = nullptr;
   if (isCounterRef(LHS)) {
     Bound = RHS;
@@ -112,9 +129,126 @@ std::optional<CountedHead> countedHeadOf(const clang::ForStmt *For) {
   }
   if (Op != clang::BO_LT && Op != clang::BO_LE)
     return std::nullopt;
+  return std::make_pair(Op, Bound);
+}
+
+/// Reads For's head as a CountedHead, or declines. The init must be a
+/// single-declarator `T i = <int literal>;`; the condition either one
+/// `i <op> <bound>` leaf (either spelling, `i < n` or `n > i`) against
+/// the SAME counter, or an `&&` CHAIN of leaves where AT LEAST ONE
+/// conjunct is such a comparison against the counter — a fixture
+/// spelling `i < v.size() && i < 150` states two independent facts
+/// ANDed together, so reading only the leaf this unit understands
+/// (`i < 150`) and ignoring the other (`i < v.size()`, an
+/// under-derivable container-size bound) is sound: the whole `&&`
+/// being true still implies the read leaf is true, so the window it
+/// states still holds — the UNREAD conjunct is never used to narrow
+/// anything, only dropped, so it can only make the loop's real
+/// admitted range a SUBSET of what is claimed here, never a superset.
+/// When more than one conjunct is a counter-comparison, the TIGHTEST
+/// (least Hi, for the `<`/`<=` shapes this unit reads — a loop only
+/// ever narrows, never widens, by adding another `&&` conjunct) wins,
+/// read by finding every readable leaf and keeping the one with the
+/// smallest resulting Hi at the SAME Start (countedHeadOf's own caller
+/// resolves Hi from Start/Op/Bound together, so this just prefers a
+/// literal/param bound whose op keeps it comparably tightest — in
+/// practice the fixtures here have exactly one readable leaf per
+/// chain, so ties do not arise; a genuine tie is broken by keeping the
+/// first one found, which is sound either way since both are true).
+/// The increment is exactly `++i`/`i++`.
+std::optional<CountedHead> countedHeadOf(const clang::ForStmt *For) {
+  const auto *InitDecl = clang::dyn_cast_or_null<clang::DeclStmt>(For->getInit());
+  if (!InitDecl || !InitDecl->isSingleDecl())
+    return std::nullopt;
+  const auto *Counter = clang::dyn_cast<clang::VarDecl>(InitDecl->getSingleDecl());
+  if (!Counter || !Counter->hasInit())
+    return std::nullopt;
+  std::optional<int64_t> Start =
+      integerLiteralValue(Counter->getInit()->IgnoreParenImpCasts());
+  if (!Start)
+    return std::nullopt;
+  if (!isCountableCounterType(Counter->getASTContext(), Counter->getType()))
+    return std::nullopt;
+  if (!For->getCond())
+    return std::nullopt;
   if (!isUnitIncrement(For->getInc(), Counter))
     return std::nullopt;
-  return CountedHead{Counter, *Start, Op, Bound};
+
+  const clang::Expr *Cond = For->getCond()->IgnoreParenImpCasts();
+
+  // The plain (non-`&&`) shape: exactly the single-leaf reading this
+  // unit always performed.
+  if (const auto *Bin = clang::dyn_cast<clang::BinaryOperator>(Cond);
+      !Bin || Bin->getOpcode() != clang::BO_LAnd) {
+    std::optional<std::pair<clang::BinaryOperatorKind, const clang::Expr *>>
+        Leaf = counterComparisonLeaf(Cond, Counter);
+    if (!Leaf)
+      return std::nullopt;
+    return CountedHead{Counter, *Start, Leaf->first, Leaf->second};
+  }
+
+  // An `&&` chain: collect every top-level conjunct (flattening nested
+  // `&&`, e.g. `a && b && c` which parses right-associated), and keep
+  // the tightest counter-comparison leaf found among them. At least
+  // one conjunct must be such a leaf, or this loop head is not read
+  // at all (the whole condition might otherwise carry no derivable
+  // bound on the counter whatsoever).
+  std::vector<const clang::Expr *> Conjuncts;
+  {
+    std::vector<const clang::Expr *> Stack{Cond};
+    while (!Stack.empty()) {
+      const clang::Expr *Next = Stack.back();
+      Stack.pop_back();
+      const auto *Bin = clang::dyn_cast<clang::BinaryOperator>(
+          Next->IgnoreParenImpCasts());
+      if (Bin && Bin->getOpcode() == clang::BO_LAnd) {
+        Stack.push_back(Bin->getRHS()->IgnoreParenImpCasts());
+        Stack.push_back(Bin->getLHS()->IgnoreParenImpCasts());
+      } else {
+        Conjuncts.push_back(Next->IgnoreParenImpCasts());
+      }
+    }
+  }
+
+  std::optional<clang::BinaryOperatorKind> BestOp;
+  const clang::Expr *BestBound = nullptr;
+  std::optional<int64_t> BestBoundLiteral;
+  for (const clang::Expr *Conjunct : Conjuncts) {
+    std::optional<std::pair<clang::BinaryOperatorKind, const clang::Expr *>>
+        Leaf = counterComparisonLeaf(Conjunct, Counter);
+    if (!Leaf)
+      continue; // not this unit's shape — dropped, never used to narrow
+    std::optional<int64_t> Literal =
+        integerLiteralValue(Leaf->second->IgnoreParenImpCasts());
+    if (!BestOp) {
+      BestOp = Leaf->first;
+      BestBound = Leaf->second;
+      BestBoundLiteral = Literal;
+      continue;
+    }
+    // A LITERAL bound always wins over a non-literal (parameter) one —
+    // it is unconditionally readable and, since every OTHER conjunct
+    // still has to hold too (`&&`), a literal conjunct's own Hi is a
+    // sound bound on the counter regardless of what the parameter
+    // conjunct's own window turns out to be (`i < 10 && i < n` implies
+    // `i < 10` on its own). Between two literals with the SAME opcode,
+    // the smaller (tighter Hi) wins; a mismatched-opcode pair keeps the
+    // first literal found rather than attempt a cross-opcode Hi
+    // comparison this reader does not need for any fixture shape.
+    if (Literal && !BestBoundLiteral) {
+      BestOp = Leaf->first;
+      BestBound = Leaf->second;
+      BestBoundLiteral = Literal;
+    } else if (Literal && BestBoundLiteral && Leaf->first == *BestOp &&
+               *Literal < *BestBoundLiteral) {
+      BestOp = Leaf->first;
+      BestBound = Leaf->second;
+      BestBoundLiteral = Literal;
+    }
+  }
+  if (!BestOp || !BestBound)
+    return std::nullopt;
+  return CountedHead{Counter, *Start, *BestOp, BestBound};
 }
 
 // ── loop.2: the guard's own window inside the body ──
@@ -646,6 +780,138 @@ bool aBodyWrittenLocalIsReadAfter(const clang::Stmt *LoopBody,
   return false;
 }
 
+// ── loop.2's OWN gate: a bound refusal is owed only where the
+// COUNTER's numeric window is asked ─────────────────────────────────
+
+/// True when Counter is read anywhere inside Expression AS A VALUE —
+/// every DeclRefExpr naming Counter EXCEPT one sitting inside an
+/// ArraySubscriptExpr's own INDEX position (`xs[i]`'s `i`) or a
+/// `.at(...)`/`operator[]` call's own argument, which reads the
+/// counter only to SELECT an element, never to carry its numeric
+/// window into whatever the subscript's own result feeds
+/// (E2.loop's `total += xs[i];` — `xs[i]`'s VALUE bears no relation to
+/// `i`'s own window, so this is not a flow this gate should count).
+/// The leaf test countersFlowInto below applies this to a candidate
+/// assignment's own RHS, so a write like `count =
+/// static_cast<int32_t>(i)` (B1.est.loop) is recognized as the
+/// counter FLOWING INTO the written local, while `total += xs[i]`
+/// (E2.loop) and `sorted = false` (a literal RHS naming no counter at
+/// all) are not.
+class CounterValueReadVisitor
+    : public clang::RecursiveASTVisitor<CounterValueReadVisitor> {
+public:
+  explicit CounterValueReadVisitor(const clang::VarDecl *Counter)
+      : Counter(Counter) {}
+
+  bool TraverseArraySubscriptExpr(clang::ArraySubscriptExpr *Sub) {
+    // Descend into the BASE (the container being indexed — a counter
+    // could in principle appear there too, e.g. a matrix of counters,
+    // though no fixture does) but skip the INDEX entirely: a counter
+    // named only as `[i]` selects an element, it does not hand the
+    // element's own binding `i`'s numeric value.
+    if (Sub->getBase() && !TraverseStmt(Sub->getBase()))
+      return false;
+    return true;
+  }
+
+  bool TraverseCXXOperatorCallExpr(clang::CXXOperatorCallExpr *Call) {
+    if (Call->getOperator() != clang::OO_Subscript)
+      return clang::RecursiveASTVisitor<
+          CounterValueReadVisitor>::TraverseCXXOperatorCallExpr(Call);
+    // `v[i]` lowered as operator[] — same carve-out as the plain
+    // ArraySubscriptExpr arm: descend into the receiver (arg 0), skip
+    // the index (arg 1).
+    if (Call->getNumArgs() > 0 && !TraverseStmt(Call->getArg(0)))
+      return false;
+    return true;
+  }
+
+  bool VisitDeclRefExpr(clang::DeclRefExpr *Ref) {
+    if (Ref->getDecl() == Counter)
+      Found = true;
+    return true;
+  }
+
+  bool Found = false;
+
+private:
+  const clang::VarDecl *Counter;
+};
+
+bool expressionReadsCounter(const clang::Expr *Expression,
+                            const clang::VarDecl *Counter) {
+  CounterValueReadVisitor Visitor(Counter);
+  Visitor.TraverseStmt(const_cast<clang::Expr *>(Expression));
+  return Visitor.Found;
+}
+
+/// True when a plain (or compound) assignment somewhere inside Body
+/// writes a LOCAL whose own RHS reads Counter directly — the counter's
+/// VALUE, not merely its presence in the loop, flows into that local.
+/// This is loop.2's own consumption test, narrower than loop.3's
+/// aBodyWrittenLocalIsReadAfter (which only asks whether ANY
+/// body-written local is read later, regardless of whether the
+/// counter's own numeric window has anything to do with that local's
+/// value — a boolean flag flipped by a comparison against the counter,
+/// e.g. `if (v[i] < v[i-1]) sorted = false;`, reads the counter only to
+/// INDEX with it, never to carry its numeric window into `sorted`, so
+/// asking for the counter's own bound on that flag's behalf would
+/// report a defect the flag's own boolean value does not have).
+class CounterFlowCollector
+    : public clang::RecursiveASTVisitor<CounterFlowCollector> {
+public:
+  CounterFlowCollector(const clang::VarDecl *Counter,
+                       const std::vector<const clang::Stmt *> &Top,
+                       size_t StartAfter)
+      : Counter(Counter), Top(Top), StartAfter(StartAfter) {}
+
+  bool VisitBinaryOperator(clang::BinaryOperator *BO) {
+    if (BO->getOpcode() != clang::BO_Assign &&
+        !clang::BinaryOperator::isCompoundAssignmentOp(BO->getOpcode()))
+      return true;
+    if (!expressionReadsCounter(BO->getRHS(), Counter))
+      return true;
+    const auto *Ref = clang::dyn_cast<clang::DeclRefExpr>(
+        BO->getLHS()->IgnoreParenImpCasts());
+    if (!Ref)
+      return true;
+    const auto *Var = clang::dyn_cast<clang::VarDecl>(Ref->getDecl());
+    if (!Var || !Var->isLocalVarDecl())
+      return true;
+    for (size_t J = StartAfter; J < Top.size(); ++J) {
+      if (isReadAnywhere(Top[J], Var)) {
+        Found = true;
+        return false; // stop early — one confirmed consumer is enough
+      }
+    }
+    return true;
+  }
+
+  bool Found = false;
+
+private:
+  const clang::VarDecl *Counter;
+  const std::vector<const clang::Stmt *> &Top;
+  size_t StartAfter;
+};
+
+/// True when the counter's own numeric value flows (via a direct
+/// assignment RHS somewhere in LoopBody) into a local that a LATER
+/// top-level statement reads — the condition under which loop.2's
+/// bound-not-derived refusal is actually owed. Mirrors
+/// aBodyWrittenLocalIsReadAfter's own "refusal owed only where a value
+/// is asked" law, narrowed to the specific value loop.2 itself
+/// produces (the counter's window), rather than any body-written
+/// local whatsoever.
+bool counterFlowsIntoConsumedLocal(const clang::Stmt *LoopBody,
+                                    const clang::VarDecl *Counter,
+                                    const std::vector<const clang::Stmt *> &Top,
+                                    size_t StartAfter) {
+  CounterFlowCollector Collector(Counter, Top, StartAfter);
+  Collector.TraverseStmt(const_cast<clang::Stmt *>(LoopBody));
+  return Collector.Found;
+}
+
 /// One `Var = Var + <literal>;` RHS's own literal step (either operand
 /// order), or std::nullopt — StatementWalk.cpp's own addStepOf,
 /// duplicated here (not exposed from that unit, the same "three lines,
@@ -807,7 +1073,25 @@ void checkLoopWalk(
     if (InBody) {
       recordRefinedWindow(Head->Counter->getSourceRange(), *InBody,
                           Head->Counter->getType().getAsString());
-    } else {
+    } else if (counterFlowsIntoConsumedLocal(For->getBody(), Head->Counter,
+                                             Top, I + 1)) {
+      // The SAME "a refusal is owed only where a VALUE is asked" gate
+      // loop.3's own naming already takes (this file's header,
+      // "THE REFUSAL IS GATED ON CONSUMPTION"), applied here to loop.2's
+      // refusal too, narrowed to the counter's OWN numeric window
+      // specifically (counterFlowsIntoConsumedLocal, above) rather than
+      // any body-written local whatsoever: the counter Head->Counter is
+      // itself loop-scoped — no read of IT ever survives the loop — so
+      // this bound is worth refusing over only when its VALUE is
+      // actually copied into some other local something later reads
+      // (B1.est.loop's `count = static_cast<int32_t>(i);`). A loop that
+      // only INDEXES with the counter (`v[i]`), or writes an unrelated
+      // boolean flag from a comparison the counter merely helped state
+      // (`if (v[i] < v[i-1]) sorted = false;`), never asks for the
+      // counter's own bound at all, so naming this refusal there would
+      // report a defect nothing downstream needs — silent instead, the
+      // same reasoning loop.3 already applies to its own construct
+      // mismatch.
       Report(For->getBeginLoc(),
              "undetermined: loop-guard-bound-not-derived (the loop's own "
              "bound is not a fixed-width signed integer parameter or "
@@ -815,8 +1099,23 @@ void checkLoopWalk(
     }
 
     // loop.1: is Top[I-1] `T total = 0;` and does For's body read as
-    // the single accumulation statement?
-    if (I == 0 || I + 1 >= Top.size()) {
+    // the single accumulation statement? Gated on InBody (loop.2's own
+    // derived counter window) having actually succeeded: loop.1's own
+    // kernel-walk premise needs the SAME bound window loop.2 derives
+    // (BoundWindow, re-derived further down), so a loop whose bound
+    // loop.2 could not read (a `.size()` call, e.g. — the shape
+    // counterWindowInBody's own BoundParam/literal reading declines)
+    // can never satisfy loop.1's own premise either; entering this
+    // block anyway would newly ask termReadsCounterOnly a question
+    // about a shape (`total += xs[i];`, the counter read only as an
+    // ArraySubscriptExpr index, never as a bare counter term) that
+    // reader was never designed to answer, producing a SPURIOUS
+    // "relational-accumulation-not-recognized" this unit did not emit
+    // before extending countedHeadOf to admit unsigned/`.size()`-bound
+    // counters (E2.loop, E6.loop) — a regression this gate prevents by
+    // keeping loop.1 scoped to loops whose bound is ALREADY known
+    // readable.
+    if (!InBody || I == 0 || I + 1 >= Top.size()) {
       continue; // no room for both the seed and the division
     }
     const auto *SeedDecl = clang::dyn_cast<clang::DeclStmt>(Top[I - 1]);

@@ -69,10 +69,22 @@
 // through to its own getExpr() and dispatched through the SAME member
 // reader as any other value, not a special literal-only case. A member
 // with NO default member initializer at all fills this position with a
-// plain ImplicitValueInitExpr and is named a decline
-// (aggregate-member-default-not-derived): this unit's floor does not
-// yet fold [dcl.init.general]'s zero-initialization rule for every
-// scalar sort.
+// plain ImplicitValueInitExpr — VALUE-INITIALIZED per [dcl.init.aggr],
+// which for a scalar with no user-provided default reduces to
+// ZERO-INITIALIZATION ([dcl.init.general]p8/p6). A fixed-width signed
+// integer member reached this way records the determined singleton
+// window {0, 0} (the exact zero-initialized value), the same
+// determined path recordRefinedWindow already takes for an explicit
+// literal — this generalizes the C7.create precedent (a `bool empty =
+// true;` default member initializer serving an omitted position, read
+// through CXXDefaultInitExpr above) past "the field HAS a default
+// initializer" to "the field has none, and zero-initialization still
+// determines its value." A member whose type this unit cannot read a
+// window through this way (a non-integer scalar, a class type with no
+// default member initializer of its own) is still named a decline
+// (aggregate-member-default-not-derived) — the floor this unit has not
+// yet folded [dcl.init.general]'s zero-initialization rule for every
+// remaining scalar sort (pointers, floating-point).
 //
 // A member whose OWN declared type is an rfl:: template
 // (Validator/Literal/Pattern/Size — reflect-cpp's own declared-
@@ -119,13 +131,17 @@ namespace clang::tidy::refined {
 /// getBeginLoc() for a member with no corresponding initializer
 /// clause). Emits no diagnostic for a member position this unit CAN
 /// read — an integer literal, a StringLiteral, a DeclRefExpr naming a
-/// ParmVarDecl or a local VarDecl this unit's readers resolve, or a
-/// nested aggregate's own recursively-read members (the determined
-/// path: the member's own window/length is recorded into
-/// RefinedWindows.h's sink via recordRefinedWindow, the same
-/// silent-on-success shape SignedOverflow.cpp's addition and
-/// GuardedIndex.cpp's subscript both take). Message names the blocking
-/// construct for a member position this unit genuinely cannot read:
+/// ParmVarDecl or a local VarDecl this unit's readers resolve, a
+/// nested aggregate's own recursively-read members, or an omitted
+/// fixed-width signed integer member with NO default member
+/// initializer of its own (zero-initialized to the determined
+/// singleton window {0, 0} per [dcl.init.general] — see this header's
+/// own file comment) (the determined path: the member's own
+/// window/length is recorded into RefinedWindows.h's sink via
+/// recordRefinedWindow, the same silent-on-success shape
+/// SignedOverflow.cpp's addition and GuardedIndex.cpp's subscript both
+/// take). Message names the blocking construct for a member position
+/// this unit genuinely cannot read:
 ///   - "undetermined: aggregate-member-call-result-not-derived" — the
 ///     initializer is a call result (CallExpr/CXXMemberCallExpr) or an
 ///     otherwise-unrecognized expression shape — the one shape this
@@ -137,10 +153,13 @@ namespace clang::tidy::refined {
 ///     own named declines — see its doc comment).
 ///   - "undetermined: aggregate-member-default-not-derived" — the
 ///     member has no corresponding initializer clause AND no default
-///     member initializer of its own (a plain ImplicitValueInitExpr —
-///     a member WITH a default member initializer instead fills this
-///     position with a CXXDefaultInitExpr, read through to a value
-///     the same way any other member position is, never this decline).
+///     member initializer of its own, AND the member's own type is not
+///     a fixed-width signed integer this unit's zero-initialization
+///     read can resolve (a plain ImplicitValueInitExpr over a
+///     non-integer scalar or class type — a member WITH a default
+///     member initializer instead fills this position with a
+///     CXXDefaultInitExpr, read through to a value the same way any
+///     other member position is, never this decline).
 /// A member whose declared type is an rfl:: template is not collected
 /// as a site at all — see this header's own file comment.
 void checkAggregateMemberShapes(

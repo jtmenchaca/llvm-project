@@ -87,6 +87,47 @@ bool fitsInsideDeclaredWindow(const SignedWindow &Derived,
   return Derived.Lo >= Declared.Lo && Derived.Hi <= Declared.Hi;
 }
 
+/// The value V wraps to modulo 2^Width, read into [0, 2^Width-1] —
+/// [basic.fundamental]p2's own unsigned-arithmetic law ("the result is
+/// the unique value of the result type that is congruent to the exact
+/// result modulo 2^n"), restated here as a plain reduction since Width
+/// is at most 63 (signedIntegerWindow's own unsigned ceiling) so
+/// 2^Width fits an int64 divisor exactly.
+int64_t wrapUnsigned(int64_t V, unsigned Width) {
+  int64_t Modulus = int64_t(1) << Width;
+  int64_t Wrapped = V % Modulus;
+  if (Wrapped < 0)
+    Wrapped += Modulus;
+  return Wrapped;
+}
+
+/// Folded's own window wrapped modulo 2^Width — E1.wrap.cpp's own
+/// uint8_wraps_on_overflow row: `uint8_t x = 255; x += 1;` folds to the
+/// mathematical [256, 256], which escapes [0, 255] the same way a
+/// signed step would, EXCEPT [basic.fundamental]p2 makes this a
+/// DEFINED wraparound for an unsigned type, not UB — the folded value
+/// is simply read modulo 2^Width rather than refused. Sound only when
+/// Folded's own Lo and Hi wrap to the SAME copy of the modulus (both
+/// endpoints land in one contiguous [k*2^Width, (k+1)*2^Width) band):
+/// a folded window spanning MORE than one full period (or straddling a
+/// period boundary without covering it entirely) wraps to two disjoint
+/// arcs, not one interval a SignedWindow can state — std::nullopt then,
+/// the same "not one window" decline this file's own switch-arm
+/// default-narrowing (DeclaredJudgment.cpp) takes for an interior
+/// exclusion.
+std::optional<SignedWindow> wrapIntoUnsignedWindow(const SignedWindow &Folded,
+                                                    unsigned Width) {
+  int64_t Modulus = int64_t(1) << Width;
+  int64_t LoPeriod =
+      Folded.Lo >= 0 ? Folded.Lo / Modulus : -((-Folded.Lo - 1) / Modulus) - 1;
+  int64_t HiPeriod =
+      Folded.Hi >= 0 ? Folded.Hi / Modulus : -((-Folded.Hi - 1) / Modulus) - 1;
+  if (LoPeriod != HiPeriod)
+    return std::nullopt;
+  return SignedWindow{wrapUnsigned(Folded.Lo, Width),
+                      wrapUnsigned(Folded.Hi, Width)};
+}
+
 /// Walks Body's own top-level statement list for one local Var: reads
 /// its literal declaration initializer as the seed window, then folds
 /// each straight-line CompoundAssignOperator on Var in statement order.
@@ -146,6 +187,26 @@ void walkCompoundAssignments(
         continue; // not one of +=/-=/*= — not read by this unit
 
       if (!fitsInsideDeclaredWindow(*Folded, DeclaredWindow)) {
+        // A signed local escaping its declared window is UB
+        // ([expr.assign]'s aliasing rule, SignedOverflow.cpp's own
+        // citation) — undetermined, no value this unit can state
+        // soundly. An UNSIGNED local instead wraps modulo 2^Width by
+        // definition ([basic.fundamental]p2) — E1.wrap.cpp's own
+        // uint8_wraps_on_overflow row — so that escape is read as a
+        // determined wrapped value instead of refused, wherever the
+        // fold stays inside one period of the modulus
+        // (wrapIntoUnsignedWindow's own decline covers the rarer case
+        // where it does not).
+        if (Var.getType().getCanonicalType()->isUnsignedIntegerType()) {
+          unsigned Width = Context.getIntWidth(Var.getType().getCanonicalType());
+          if (std::optional<SignedWindow> Wrapped =
+                  wrapIntoUnsignedWindow(*Folded, Width)) {
+            Current = *Wrapped;
+            recordRefinedWindow(CAO->getSourceRange(), Current,
+                                Var.getType().getAsString());
+            continue;
+          }
+        }
         Report(CAO->getBeginLoc(),
                "undetermined: signed-overflow-on-compound-assignment (the "
                "folded window does not fit inside the local's declared "

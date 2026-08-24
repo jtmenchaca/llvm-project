@@ -94,7 +94,17 @@ class KernelSeam;
 ///    anywhere in either statement, ...) — Loc is the loop's own
 ///    getBeginLoc(), Message "undetermined: relational-accumulation-
 ///    not-recognized" naming the shape mismatch, or a kernel-seam
-///    failure reason when Seam is null/not live/does not answer.
+///    failure reason when Seam is null/not live/does not answer. This
+///    whole block is entered ONLY when loop.2's own bound derivation
+///    (below) already succeeded for the SAME loop — loop.1's own
+///    kernel premise needs that identical bound window, so a loop
+///    whose bound loop.2 could not read (a `.size()` call, e.g.) is
+///    skipped here too rather than asking termReadsCounterOnly a
+///    question about a term shape it was never built to answer (an
+///    ArraySubscriptExpr reading the counter only as an index, e.g.),
+///    which would otherwise report a SPURIOUS
+///    "relational-accumulation-not-recognized" for a loop loop.1 was
+///    never in the business of judging in the first place.
 ///  - loop.2: for a `for (T i = <init>; i <op> <bound>; ++i)` loop NOT
 ///    recognized as loop.1's accumulation (or recognized but reported
 ///    only for a shape the ask itself declines), the guard's own
@@ -104,20 +114,45 @@ class KernelSeam;
 ///    guard machinery applied to the loop's own condition as if it
 ///    were an enclosing `if`. Recorded via recordRefinedWindow at the
 ///    loop variable's own declaration range; emits no diagnostic. Read
-///    ONLY for a canonical `for (T i = <int-literal>; i <op> <bound>;
-///    ++i)` (or `i++`) loop over a fixed-width signed integer `i` —
-///    every other loop head shape (a decrementing loop, a
-///    non-canonical increment, a `while`/`do`, a non-integer counter)
-///    is left to loop.3's naming.
+///    for a canonical `for (T i = <int-literal>; i <op> <bound>; ++i)`
+///    (or `i++`) loop over EITHER a fixed-width signed integer `i` OR
+///    an UNSIGNED integer `i` of any width (`size_t` included — the
+///    counter's own numeric window always comes from the loop's own
+///    Start/bound, never the type's full declared range, so the
+///    unsigned admission is sound at any width). The condition may
+///    also be an `&&` CHAIN with at least one conjunct comparing `i`
+///    against a literal or a fixed-width signed parameter — a
+///    fixture spelling `i < v.size() && i < 150` reads only the `i <
+///    150` conjunct (the `.size()` conjunct is dropped, never used to
+///    narrow), sound because the whole `&&` holding still implies the
+///    read conjunct holds. Every other loop head shape (a decrementing
+///    loop, a non-canonical increment, a `while`/`do`, a non-integer
+///    counter) is left to loop.3's naming.
+///
+///    THIS BOUND-DERIVATION CAN ITSELF DECLINE (the condition's bound
+///    is a container `.size()` call or another shape this unit does
+///    not read at all — B3.keep.trans/B3.use.precond/B5.use.index/
+///    E2.loop/E6.loop's own `for (size_t i = ...; i < v.size(); ++i)`
+///    shape) WITHOUT reporting, UNLESS the counter's own VALUE (not
+///    merely its presence as an array-subscript INDEX) is copied by a
+///    direct assignment into some local a LATER top-level statement
+///    reads (counterFlowsIntoConsumedLocal) — the SAME "a refusal is
+///    owed only where a value is asked" law loop.3's own gate states,
+///    narrowed here to the counter's own numeric window specifically
+///    rather than any body-written local. A loop that only INDEXES
+///    with the counter, or writes an unrelated flag from a comparison
+///    the counter merely helped state, has no such consumer, so
+///    "undetermined: loop-guard-bound-not-derived" stays silent for
+///    it.
 ///  - loop.3: a `for` loop matching neither loop.1 nor loop.2's
 ///    canonical head reports "undetermined: loop-shape-not-walked",
 ///    naming the first construct that defeated it: a `for` loop whose
 ///    increment is not `++i`/`i++` (a step this unit does not read),
-///    whose condition is not `i <op> <bound>` against a fixed-width
-///    signed integer counter, or whose init is not `T i =
-///    <int-literal>`. A `while`/`do` loop is not visited by this
-///    unit's collector at all (ForStmt only) and produces no row here
-///    either way.
+///    whose condition is not `i <op> <bound>` (or an `&&` chain with
+///    at least one such conjunct) against a countable counter, or
+///    whose init is not `T i = <int-literal>`. A `while`/`do` loop is
+///    not visited by this unit's collector at all (ForStmt only) and
+///    produces no row here either way.
 ///
 ///    THE REFUSAL IS GATED ON CONSUMPTION: a non-canonical loop is
 ///    reported ONLY when its body writes at least one LOCAL that some

@@ -51,14 +51,43 @@ std::string lifetimeCodeWire(LifetimeCode Code) {
 const char *const MovedOrFreedSetWire =
     R"({"forms":[{"form":"oneOf","w":[{"num":1,"exp":0},{"num":2,"exp":0}]}]})";
 
+/// True for a std::unique_ptr/std::shared_ptr/std::weak_ptr local —
+/// NullDereference.cpp's own named construct (isSmartPointerRecord,
+/// restated here since the two files share no header for it). Excluded
+/// from isPlainValueTypedLocal below for the same "one unit's more
+/// specific construct owns the site" reason NullDereference.cpp itself
+/// excludes a weak_ptr's own `.lock()` result from its generic aliasing
+/// decline (isWeakPointerLockResult's own doc comment): a smart
+/// pointer's post-move null-state is [unique.ptr.single.ctor]'s own
+/// \ensures clause, a fact NullDereference.cpp's smartPointerStateAtUse
+/// already reads directly, never a moved-from CONTENT question this
+/// unit's kernel-seam disjointness ask has any premise for. Without this
+/// exclusion, `auto t = std::move(u); return u->value;` was reported
+/// TWICE at the same site — this unit's own generic
+/// undetermined-use-after-move alongside NullDereference.cpp's more
+/// specific determined null-dereference fire.
+bool isSmartPointerRecord(const clang::CXXRecordDecl *Record) {
+  if (!Record)
+    return false;
+  const std::string Name = Record->getQualifiedNameAsString();
+  return Name == "std::unique_ptr" || Name == "std::shared_ptr" ||
+         Name == "std::weak_ptr";
+}
+
 /// True for a value-typed (non-pointer, non-reference) class/struct
 /// local — the finding's own scope cut: "no pointers, no fields, no
 /// aliasing." A pointer or reference-typed local is left alone; this
 /// unit does not attempt the aliasing question the finding names as
-/// genuinely unresolved (§1c's aliasing subsection).
+/// genuinely unresolved (§1c's aliasing subsection). A std::unique_ptr/
+/// std::shared_ptr/std::weak_ptr local is also left alone: it is a
+/// class type, but its own null-state (including its post-move value)
+/// is NullDereference.cpp's own construct, not this unit's generic
+/// moved-from-content question.
 bool isPlainValueTypedLocal(const clang::VarDecl *Var) {
   clang::QualType T = Var->getType().getCanonicalType();
   if (T->isPointerType() || T->isReferenceType())
+    return false;
+  if (isSmartPointerRecord(T->getAsCXXRecordDecl()))
     return false;
   return T->isRecordType();
 }

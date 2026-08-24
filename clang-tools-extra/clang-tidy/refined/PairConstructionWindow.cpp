@@ -12,10 +12,14 @@
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/DeclCXX.h"
+#include "clang/AST/DeclTemplate.h"
 #include "clang/AST/Expr.h"
 #include "clang/AST/ExprCXX.h"
 #include "clang/AST/RecursiveASTVisitor.h"
+#include "clang/AST/Stmt.h"
+#include "clang/AST/StmtCXX.h"
 #include "clang/AST/Type.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/Support/Casting.h"
 #include <cstdint>
 #include <optional>
@@ -31,6 +35,55 @@ namespace {
 /// exactly.
 bool isPairRecord(const clang::CXXRecordDecl *Record) {
   return Record && Record->getQualifiedNameAsString() == "std::pair";
+}
+
+/// The K, V template arguments of a std::map/std::multimap/
+/// std::unordered_map/std::unordered_multimap specialization, or
+/// nullopt for any other type — the source of a range-for's own
+/// implicit element type ([associative.reqmts]'s/[unord.req]'s own
+/// `value_type` = `std::pair<const K, V>`, the shape [dcl.struct.bind]
+/// decomposes a `for (const auto& [k, v] : m)` loop variable into via
+/// std::pair's own std::get overload, [dcl.struct.bind]'s tuple-like
+/// path). T is stripped to its own non-reference, canonical CXXRecordDecl
+/// first (getNonReferenceType — the same reference-peel PairMemberCollector's
+/// own DecompositionDecl reading already takes for `auto& [a,b] = p;` —
+/// then getAsCXXRecordDecl, mirroring isPairRecord's own by-canonical-
+/// record recognition rather than the sugar-only TemplateSpecializationType
+/// route, since a range-for's own range-init type reaches this function
+/// through a parameter's declared (possibly reference, possibly
+/// already-canonical) type, not a field's freshly-written sugar). Read
+/// by template name off the ClassTemplateSpecializationDecl's own
+/// template argument list — the two arguments ARE K and V directly, no
+/// further const-qualification stripping needed (the caller reads K/V's
+/// own window through signedIntegerWindow, which already declines a
+/// const-qualified integer's window question by canonicalizing first,
+/// the same way it does for any other const-qualified operand).
+std::optional<std::pair<clang::QualType, clang::QualType>>
+mapKeyValueTypes(clang::QualType T) {
+  const clang::CXXRecordDecl *Record =
+      T.getNonReferenceType().getCanonicalType()->getAsCXXRecordDecl();
+  const auto *Specialization =
+      clang::dyn_cast_or_null<clang::ClassTemplateSpecializationDecl>(Record);
+  if (!Specialization)
+    return std::nullopt;
+  std::string QualifiedName = Specialization->getQualifiedNameAsString();
+  static const char *const MapNames[] = {
+      "std::map", "std::multimap", "std::unordered_map",
+      "std::unordered_multimap"};
+  bool IsMap = false;
+  for (const char *Name : MapNames)
+    if (QualifiedName == Name)
+      IsMap = true;
+  if (!IsMap)
+    return std::nullopt;
+  const clang::TemplateArgumentList &Args = Specialization->getTemplateArgs();
+  if (Args.size() < 2)
+    return std::nullopt;
+  clang::QualType Key = Args[0].getAsType();
+  clang::QualType Value = Args[1].getAsType();
+  if (Key.isNull() || Value.isNull())
+    return std::nullopt;
+  return std::make_pair(Key, Value);
 }
 
 /// Peels E down through every wrapper node that carries no judgment of
@@ -217,6 +270,76 @@ public:
   std::vector<BindingRead> Reads;
 };
 
+/// One binding from a range-for's own structured-binding loop variable
+/// over a recognized std::map/std::multimap/std::unordered_map/
+/// std::unordered_multimap — `for (const auto& [k, v] : m)`. Index 0 is
+/// the key position, index 1 the value position. ElementType is the
+/// binding's own declared type (K or V, whichever Index names) — read
+/// directly off the map's own template arguments (mapKeyValueTypes),
+/// never a literal VALUE (a range-for's element comes from iteration,
+/// not a construction this unit could read a value through) — the same
+/// "plain type seeds as its own declared window" doctrine an unguarded
+/// parameter's full window already states, restated here for a map's
+/// own element sort per position. A binding whose ElementType is not a
+/// fixed-width signed integer (a std::string key, most commonly) is
+/// left UNCOLLECTED here — recorded neither as a window nor as a
+/// report — the same silent skip every non-integer-typed operand takes
+/// throughout this checker (a bare std::string parameter is never
+/// "undetermined" for lacking an integer window; it simply carries no
+/// such claim). See checkStructuredBindings' own map-range-for loop for
+/// the skip.
+struct MapRangeForBindingRead {
+  const clang::BindingDecl *Binding;
+  clang::QualType ElementType;
+};
+
+/// Collects every binding of a range-for's own `for (const auto& [k, v]
+/// : m)` loop variable, when `m`'s own type ([stmt.ranged]'s
+/// range-init, peeled of casts/parens/references down to its
+/// canonical record) is a recognized map specialization
+/// (mapKeyValueTypes). getLoopVarStmt()'s single decl is the loop
+/// variable's own DecompositionDecl for a structured-binding range-for
+/// ([dcl.struct.bind]'s own tuple-like path through std::pair's
+/// std::get, restated in this header's file comment) — read directly
+/// here rather than through VisitDecompositionDecl's own generic walk,
+/// since a range-for's own loop variable has no CXXConstructExpr
+/// initializer DecompositionCollector's sibling path could ever match
+/// (its "initializer" is the loop's own synthesized *__begin
+/// dereference, not a construction this unit reads a value through).
+class MapRangeForBindingCollector
+    : public clang::RecursiveASTVisitor<MapRangeForBindingCollector> {
+public:
+  bool VisitCXXForRangeStmt(clang::CXXForRangeStmt *RangeFor) {
+    const clang::Expr *RangeInit = RangeFor->getRangeInit();
+    if (!RangeInit)
+      return true;
+    std::optional<std::pair<clang::QualType, clang::QualType>> KeyValue =
+        mapKeyValueTypes(RangeInit->getType());
+    if (!KeyValue)
+      return true;
+
+    const clang::DeclStmt *LoopVarStmt = RangeFor->getLoopVarStmt();
+    if (!LoopVarStmt || !LoopVarStmt->isSingleDecl())
+      return true;
+    const auto *Decomp =
+        clang::dyn_cast<clang::DecompositionDecl>(LoopVarStmt->getSingleDecl());
+    if (!Decomp)
+      return true;
+    llvm::ArrayRef<clang::BindingDecl *> Bindings = Decomp->bindings();
+    if (Bindings.size() != 2)
+      return true; // A std::map's own value_type is always std::pair<const
+                    // K, V> — a mismatched binding count here means this
+                    // loop variable is not truly the two-name shape this
+                    // unit reads (should not occur; skipped defensively).
+
+    Reads.push_back({Bindings[0], KeyValue->first});
+    Reads.push_back({Bindings[1], KeyValue->second});
+    return true;
+  }
+
+  std::vector<MapRangeForBindingRead> Reads;
+};
+
 } // namespace
 
 void checkPairConstructionWindows(
@@ -264,10 +387,49 @@ void checkStructuredBindings(
     return;
   clang::ASTContext &Context = Function->getASTContext();
 
+  // The map-range-for path runs FIRST: `for (const auto& [k, v] : m)`'s
+  // own loop-variable DecompositionDecl is ALSO a local DecompositionDecl
+  // DecompositionCollector's own generic walk below would otherwise visit
+  // and try pairLiteralArgsOf against (always failing — a range-for's
+  // "initializer" is the loop's own synthesized *__begin dereference, not
+  // a construction) — every BindingDecl this collector reads is recorded
+  // here (its own declared-type window, per this file's own
+  // MapRangeForBindingRead doc comment) and tracked in MapBindings so the
+  // generic walk below skips it rather than double-reporting.
+  MapRangeForBindingCollector MapCollector;
+  MapCollector.TraverseStmt(const_cast<clang::Stmt *>(Function->getBody()));
+
+  llvm::DenseMap<const clang::BindingDecl *, bool> MapBindings;
+  for (const MapRangeForBindingRead &Read : MapCollector.Reads) {
+    MapBindings[Read.Binding] = true;
+    std::optional<SignedWindow> Window =
+        signedIntegerWindow(Context, Read.ElementType);
+    if (!Window) {
+      // Not a fixed-width signed integer (a std::string key, a
+      // user-defined value type, ...) is not a refusal — this
+      // binding carries no integer-window claim to answer in the
+      // first place, the same silent skip every non-integer-typed
+      // operand takes elsewhere in this checker (signedParam/
+      // signedIntegerWindow's own callers return std::nullopt and
+      // move on with no Report, e.g. WindowNarrowing.cpp's operand
+      // readers). Reporting here would flag every std::map<std::string,
+      // V> range-for's own key binding as undetermined even when no
+      // downstream site ever reads that key as an integer window
+      // (A8.xfer.keys/entries/iterate: the claim is sequence length
+      // and ordering, never the key's own value window).
+      continue;
+    }
+    recordRefinedWindow(Read.Binding->getSourceRange(), *Window,
+                        Read.ElementType.getAsString());
+  }
+
   DecompositionCollector Collector;
   Collector.TraverseStmt(const_cast<clang::Stmt *>(Function->getBody()));
 
   for (const BindingRead &Read : Collector.Reads) {
+    if (MapBindings.contains(Read.Binding))
+      continue;
+
     clang::SourceLocation Loc = Read.Binding->getLocation();
 
     std::optional<std::pair<int64_t, int64_t>> Args =

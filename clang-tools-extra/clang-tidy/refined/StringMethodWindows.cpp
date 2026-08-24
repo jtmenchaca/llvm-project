@@ -19,6 +19,7 @@
 #include "llvm/Support/Casting.h"
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>
@@ -103,6 +104,18 @@ struct FindFound {
   int64_t Pos;
 };
 
+/// One recognized `.size()` call on a literal-initialized receiver —
+/// [string.capacity]'s own size() returns the character count exactly,
+/// the SAME literal-receiver reading substr/find already take, extended
+/// to this one more [string.classes] member (Hover recording only; the
+/// judgment-facing derivation is stringMethodResultWindow below, which
+/// covers this arm PLUS the non-literal-receiver case that arm alone
+/// does not reach).
+struct SizeFound {
+  const clang::CXXMemberCallExpr *Call;
+  const clang::StringLiteral *Receiver;
+};
+
 class StringMethodCollector
     : public clang::RecursiveASTVisitor<StringMethodCollector> {
 public:
@@ -119,6 +132,10 @@ public:
       visitSubstr(Call, Receiver);
       return true;
     }
+    if (simpleName(Method) == "size" && Call->getNumArgs() == 0) {
+      Sizes.push_back({Call, Receiver});
+      return true;
+    }
     static const llvm::StringRef FindFamily[] = {
         "find",       "rfind",           "find_first_of",
         "find_last_of", "find_first_not_of", "find_last_not_of"};
@@ -133,6 +150,7 @@ public:
 
   std::vector<SubstrFound> Substrs;
   std::vector<FindFound> Finds;
+  std::vector<SizeFound> Sizes;
 
 private:
   void visitSubstr(clang::CXXMemberCallExpr *Call,
@@ -470,6 +488,12 @@ void checkStringMethodWindows(
                         SignedWindow{0, ResultLength}, "std::string");
   }
 
+  for (const SizeFound &Found : Collector.Sizes) {
+    int64_t Length = static_cast<int64_t>(Found.Receiver->getLength());
+    recordRefinedWindow(Found.Call->getSourceRange(),
+                        SignedWindow{Length, Length}, "std::string::size_type");
+  }
+
   for (const FindFound &Found : Collector.Finds) {
     std::string Hay = literalBytes(*Found.Receiver);
     std::optional<size_t> Result =
@@ -561,6 +585,88 @@ void checkToupperTolowerPremise(
     // recorded, no diagnostic (the same silent-decline posture
     // StringMethodCollector's own non-constant substr/find args take).
   }
+}
+
+namespace {
+
+/// literalNeedleText's free-function twin -- StringMethodCollector::
+/// literalNeedleText's own three-branch read (a StringLiteral argument's
+/// full text; a single-char literal's one byte; a std::string argument
+/// itself literal-initialized), duplicated here rather than exposed as a
+/// public member, since stringMethodResultWindow below needs it at
+/// namespace scope and StringMethodCollector's own instance state
+/// (Substrs/Finds/Sizes) is not otherwise needed here.
+std::optional<std::string> needleTextOf(const clang::Expr *Arg) {
+  const clang::Expr *Peeled = Arg->IgnoreParenImpCasts();
+  if (const auto *Literal = clang::dyn_cast<clang::StringLiteral>(Peeled))
+    return Literal->getString().str();
+  if (const auto *CharLit = clang::dyn_cast<clang::CharacterLiteral>(Peeled))
+    return std::string(1, static_cast<char>(CharLit->getValue()));
+  if (const clang::StringLiteral *Nested = literalInitializer(Peeled))
+    return Nested->getString().str();
+  return std::nullopt;
+}
+
+} // namespace
+
+std::optional<SignedWindow>
+stringMethodResultWindow(const clang::CXXMemberCallExpr *Call) {
+  const clang::CXXMethodDecl *Method = Call->getMethodDecl();
+  if (!Method || !isStdString(Method->getParent()))
+    return std::nullopt;
+  llvm::StringRef Name = simpleName(Method);
+
+  if (Name == "size") {
+    if (Call->getNumArgs() != 0)
+      return std::nullopt;
+    if (const clang::StringLiteral *Receiver =
+            literalInitializer(Call->getImplicitObjectArgument())) {
+      int64_t Length = static_cast<int64_t>(Receiver->getLength());
+      return SignedWindow{Length, Length};
+    }
+    // Any other std::string receiver (a parameter, a non-literal local,
+    // a field): size_type is unsigned, so the result is non-negative and
+    // otherwise unbounded -- [string.capacity] states no other bound
+    // absent a known receiver.
+    return SignedWindow{0, std::numeric_limits<int64_t>::max()};
+  }
+
+  static const llvm::StringRef FindFamily[] = {
+      "find",       "rfind",           "find_first_of",
+      "find_last_of", "find_first_not_of", "find_last_not_of"};
+  bool IsFindFamily = false;
+  for (llvm::StringRef Candidate : FindFamily)
+    IsFindFamily = IsFindFamily || Name == Candidate;
+  if (!IsFindFamily)
+    return std::nullopt;
+  if (Call->getNumArgs() < 1)
+    return std::nullopt;
+
+  const clang::StringLiteral *Receiver =
+      literalInitializer(Call->getImplicitObjectArgument());
+  std::optional<std::string> Needle = needleTextOf(Call->getArg(0));
+  std::optional<int64_t> Pos;
+  if (Call->getNumArgs() >= 2) {
+    Pos = constantSizeArg(Call->getArg(1));
+  } else if (Receiver) {
+    bool Backward = Name == "rfind" || Name == "find_last_of" ||
+                    Name == "find_last_not_of";
+    Pos = Backward ? static_cast<int64_t>(Receiver->getLength()) : 0;
+  }
+
+  if (Receiver && Needle && Pos) {
+    std::string Hay = literalBytes(*Receiver);
+    std::optional<size_t> Result = findResult(Name, Hay, *Needle, *Pos);
+    if (!Result)
+      return SignedWindow{-1, -1}; // npos, folded to this window's sentinel
+    int64_t Value = static_cast<int64_t>(*Result);
+    return SignedWindow{Value, Value};
+  }
+  // Any other receiver/needle/pos shape: every find-family result is
+  // either a non-negative position or the npos sentinel (folded to -1
+  // the same way the exact-literal arm above states it) -- no tighter
+  // bound is provable without all three operands literal.
+  return SignedWindow{-1, std::numeric_limits<int64_t>::max()};
 }
 
 } // namespace clang::tidy::refined

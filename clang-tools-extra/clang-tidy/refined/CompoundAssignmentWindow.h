@@ -99,18 +99,26 @@ bool mentionsCompoundAssignmentOn(const clang::VarDecl &Var,
                                   const clang::Stmt *S);
 
 /// Report(Loc, Message) is called once per straight-line
-/// CompoundAssignOperator (+=/-=/*=) on a fixed-width signed integer
-/// local whose declaration initializer is an integer literal and whose
-/// RHS is an integer literal. Loc is the compound-assignment
-/// statement's own getBeginLoc(). Emits no diagnostic when the folded
-/// result window fits inside the local's own declared type window (the
-/// determined path: the accumulated window is recorded into
-/// RefinedWindows.h's sink at that statement, the same
-/// no-diagnostic-on-success shape SignedOverflow.cpp's addition takes).
+/// CompoundAssignOperator (+=/-=/*=) on a fixed-width signed OR
+/// unsigned integer local whose declaration initializer is an integer
+/// literal and whose RHS is an integer literal. Loc is the compound-
+/// assignment statement's own getBeginLoc(). Emits no diagnostic when
+/// the folded result window fits inside the local's own declared type
+/// window (the determined path: the accumulated window is recorded
+/// into RefinedWindows.h's sink at that statement, the same
+/// no-diagnostic-on-success shape SignedOverflow.cpp's addition takes)
+/// — OR, for an UNSIGNED local, when a folded step escapes the declared
+/// window but wraps modulo 2^Width within one period
+/// ([basic.fundamental]p2's own defined-wraparound law, E1.wrap.cpp's
+/// own uint8_wraps_on_overflow row: `uint8_t x = 255; x += 1;` records
+/// the wrapped {0}, not a diagnostic — unsigned overflow is not UB).
 /// Message names the blocking construct:
-///   - "undetermined: signed-overflow-on-compound-assignment" when the
-///     folded result window does not fit inside the local's declared
-///     type window (the same UB the plain-operator axis refuses).
+///   - "undetermined: signed-overflow-on-compound-assignment" when a
+///     SIGNED local's folded result window does not fit inside its
+///     declared type window (the same UB the plain-operator axis
+///     refuses) — or an UNSIGNED local's folded window spans more than
+///     one period of 2^Width, wrapping to two disjoint arcs rather than
+///     one interval this unit can state.
 ///   - "undetermined: compound-assignment-operand-not-literal" when
 ///     the RHS is not an integer literal (a parameter, a call, another
 ///     local) — this unit's floor is a literal RHS only, the same

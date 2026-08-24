@@ -501,6 +501,23 @@ noSeamMathCallWindow(clang::ASTContext &Context, const clang::CompoundStmt &Body
   return std::nullopt;
 }
 
+std::optional<FloatImage> mathCallImage(const clang::CallExpr *Call) {
+  const clang::FunctionDecl *Callee = stdFreeFunctionCallee(Call);
+  if (!Callee)
+    return std::nullopt;
+  llvm::StringRef Name = simpleName(Callee);
+  if (Name != "sin" && Name != "cos")
+    return std::nullopt;
+  if (Call->getNumArgs() != 1)
+    return std::nullopt;
+  // No operand window is read at all: sin/cos are bounded over their
+  // WHOLE domain (see this function's own doc comment in MathSuite.h
+  // for the [c.math] citation and the IEEE-754 NaN-propagation
+  // argument), so the answer does not depend on what floatOperandWindow
+  // would say about the argument.
+  return FloatImage{FloatWindow{-1.0, 1.0}, /*AdmitsNaN=*/true};
+}
+
 void checkMathSuite(
     const clang::FunctionDecl *Function, KernelSeam *Seam,
     const std::function<void(clang::SourceLocation, llvm::StringRef)>
@@ -588,6 +605,20 @@ void checkMathSuite(
     if (Site.Args.size() == 2)
       B = floatOperandWindow(Context, *Body, Site.Args[1],
                               Site.EnclosingConditions);
+
+    // sin/cos over an operand with no derivable finite window: the
+    // whole-domain [-1, 1] union {NaN} fact IS derivable here (see
+    // mathCallImage's own doc comment for the [c.math] citation and
+    // the IEEE-754 argument), but this loop only ever REPORTS a
+    // FloatWindow (recordRefinedFloatWindow) or a plain diagnostic
+    // sentence — neither carries a NaN-admitting set, and printing the
+    // fact as a diagnostic here would be reporting a claim no
+    // containment judge has actually consumed, exactly the
+    // moved-between-buckets outcome this checker's own doctrine
+    // forbids. So this site still falls through to the generic decline
+    // below (a real undetermined, not a dressed-up one) until
+    // DeclaredJudgment's float containment ladder is the one asking for
+    // the fact through mathCallImage below.
     if (!A || (Site.Args.size() == 2 && !B)) {
       Report(Loc, "undetermined: math-operand-window-not-derived (an "
                   "operand is not a literal, guarded parameter, or "

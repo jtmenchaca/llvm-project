@@ -67,6 +67,16 @@ namespace clang::tidy::refined {
 /// "undetermined" — this fact is fully determined either way, not
 /// blocked on an unrecognized construct the way the kernel-seam units
 /// are.
+///
+/// One AST pre-pass narrows what gets relayed: a mutex this function's
+/// own straight-line statements show unconditionally locked (`m.lock();`)
+/// before a LATER `if (m.try_lock())` is a dead-branch shape — a
+/// non-recursive std::mutex's try_lock() cannot actually return true
+/// while the same thread already holds it, so the annotation-driven
+/// analysis's own "acquire on true" modeling of that unreachable branch
+/// produces a phantom double-lock/inconsistent-release cascade rather
+/// than a real violation. Every fact naming such a mutex is suppressed
+/// entirely for this function, rather than relayed.
 void checkLockDiscipline(
     const clang::FunctionDecl *Function,
     const std::function<void(clang::SourceLocation, llvm::StringRef)>

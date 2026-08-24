@@ -22,6 +22,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Casting.h"
+#include <optional>
 #include <string>
 
 namespace clang::tidy::refined {
@@ -267,9 +268,28 @@ void reportAggregateMembers(
       // No corresponding initializer clause reached this position, AND
       // the field declares no default member initializer of its own
       // (a plain scalar with no `= value`) — [dcl.init.aggr]'s own
-      // rule copy-initializes from an empty list, and this unit does
-      // not yet fold [dcl.init.general]'s zero-initialization rule for
-      // every scalar sort.
+      // rule copy-initializes from an empty list, i.e. VALUE-
+      // INITIALIZES the member ([dcl.init.general]p8's own "if T is a
+      // (possibly cv-qualified) non-union class type ... the object is
+      // default-initialized ... otherwise, the object is
+      // zero-initialized" for a scalar member with no user-provided
+      // default). A fixed-width signed integer member zero-initializes
+      // to the exact value 0 ([dcl.init.general]p6's own "zero-
+      // initialization ... produces ... the value 0"): the same
+      // determined singleton window an explicit `= 0` literal member
+      // already records, generalizing the C7.create precedent (a bare
+      // `bool empty = true;` default member initializer serving an
+      // omitted position, read through CXXDefaultInitExpr above) past
+      // "the field HAS a default initializer" to "the field has NONE,
+      // and its own zero-initialized value is still fully known."
+      if (Field) {
+        if (std::optional<SignedWindow> Window =
+                signedIntegerWindow(Context, Field->getType())) {
+          recordRefinedWindow(Init->getSourceRange(), SignedWindow{0, 0},
+                              Field->getType().getAsString());
+          continue;
+        }
+      }
       Report(List.getBeginLoc(),
              "undetermined: aggregate-member-default-not-derived (member " +
                  Label +

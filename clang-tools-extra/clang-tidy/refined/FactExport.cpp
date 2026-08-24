@@ -670,7 +670,15 @@ const clang::FunctionDecl *findCalledFunction(const clang::DeclContext *Context,
                                                llvm::StringRef Calls) {
   for (const clang::Decl *D : Context->decls()) {
     if (const auto *Function = clang::dyn_cast<clang::FunctionDecl>(D)) {
-      if (Function->hasBody() && Function->getName() == Calls)
+      // getIdentifier() is null for a special member name (a
+      // destructor/operator/conversion function's DeclarationName is
+      // not a simple identifier) — NamedDecl::getName() asserts on
+      // those. Calls is always a plain identifier the caller typed
+      // (FactExportCalls), so a special-named function can never be
+      // the one it names; the identifier guard declines that walk
+      // step instead of crashing on it.
+      if (Function->hasBody() && Function->getIdentifier() &&
+          Function->getName() == Calls)
         return Function;
       continue;
     }
@@ -693,6 +701,11 @@ void exportFacts(
   const clang::FunctionDecl *CalledFunction = nullptr;
   llvm::json::Value Row = nullptr;
 
+  // findCalledFunction's own identifier guard means Function below is
+  // always simple-identifier-named — the two ->getName() reads further
+  // down (Report(...) and Functions[...]) rely on that invariant rather
+  // than repeating the guard; a future caller passing an unmatched
+  // FunctionDecl in here would need to add its own.
   if (const clang::FunctionDecl *Function = findCalledFunction(TU, Calls)) {
     if (std::optional<FunctionFacts> Facts = functionFactsOf(*Function)) {
       CalledFunction = Function;

@@ -18,6 +18,7 @@
 #include "clang/AST/Type.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Casting.h"
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -37,40 +38,68 @@ const clang::DeclRefExpr *refToVar(const clang::Expr *E,
   return Ref;
 }
 
-/// True for a local `std::vector<...>` VarDecl — this unit's own
-/// container cut, "std::vector ONLY," per the header comment. Read off
-/// the record's qualified name rather than a hardcoded template
-/// pattern, mirroring how EnumeratorSet.cpp reads a declared EnumDecl
-/// rather than re-deriving enum shape.
-bool isLocalVectorDecl(const clang::VarDecl *Var) {
+/// The container families this unit distinguishes, each with its own
+/// invalidation rule per this file's header comment: Vector reads
+/// [vector.modifiers]/[vector.capacity]/[sequence.reqmts]'s clear()
+/// row unchanged; NodeBased reads [associative.reqmts]/
+/// [list.modifiers] (insert preserves, erase invalidates only the
+/// erased element — read here as reallocation-not-excluded, since this
+/// unit's single-iterator tracking cannot tell "the erased element"
+/// from "some other live iterator into the same container"); Unordered
+/// is NodeBased's own rule PLUS a rehash-conditional insert
+/// ([unord.req]); Deque and String are named refusals, each by its own
+/// construct.
+enum class ContainerFamily { Vector, NodeBased, Unordered, Deque, String };
+
+/// One local container VarDecl's own family, or nullopt when Var is not
+/// a container this unit tracks at all (a non-container local, or a
+/// standard container shape outside this unit's recognized set).
+std::optional<ContainerFamily> containerFamilyOf(const clang::VarDecl *Var) {
   if (!Var->isLocalVarDecl())
-    return false;
+    return std::nullopt;
   const clang::CXXRecordDecl *Record =
       Var->getType().getCanonicalType()->getAsCXXRecordDecl();
   if (!Record)
-    return false;
-  return Record->getQualifiedNameAsString() == "std::vector";
+    return std::nullopt;
+  const std::string Name = Record->getQualifiedNameAsString();
+  if (Name == "std::vector")
+    return ContainerFamily::Vector;
+  if (Name == "std::deque")
+    return ContainerFamily::Deque;
+  if (Name == "std::basic_string")
+    return ContainerFamily::String;
+  static const char *const NodeBased[] = {
+      "std::list", "std::forward_list", "std::map",    "std::multimap",
+      "std::set",  "std::multiset"};
+  for (const char *Other : NodeBased)
+    if (Name == Other)
+      return ContainerFamily::NodeBased;
+  static const char *const UnorderedNames[] = {
+      "std::unordered_map", "std::unordered_multimap", "std::unordered_set",
+      "std::unordered_multiset"};
+  for (const char *Other : UnorderedNames)
+    if (Name == Other)
+      return ContainerFamily::Unordered;
+  return std::nullopt;
 }
 
-/// True for a local VarDecl of some OTHER standard sequence/associative
-/// container (not std::vector) — the refusal row this unit names by
-/// construct rather than silently ignoring.
-bool isLocalOtherContainerDecl(const clang::VarDecl *Var) {
-  if (!Var->isLocalVarDecl())
-    return false;
-  const clang::CXXRecordDecl *Record =
-      Var->getType().getCanonicalType()->getAsCXXRecordDecl();
-  if (!Record)
-    return false;
-  const std::string Name = Record->getQualifiedNameAsString();
-  static const char *const Others[] = {
-      "std::list",         "std::deque",           "std::map",
-      "std::set",          "std::unordered_map",   "std::unordered_set",
-      "std::forward_list"};
-  for (const char *Other : Others)
-    if (Name == Other)
-      return true;
-  return false;
+/// The construct name a Deque/String family names its own refusal by —
+/// only these two families are ever unreadable outright; every other
+/// family has a rule this unit reads (Vector's existing rule, or the
+/// new NodeBased/Unordered rule below).
+llvm::StringRef refusedConstructName(ContainerFamily Family) {
+  switch (Family) {
+  case ContainerFamily::Deque:
+    return "deque";
+  case ContainerFamily::String:
+    return "string";
+  default:
+    return "";
+  }
+}
+
+bool familyIsRefused(ContainerFamily Family) {
+  return Family == ContainerFamily::Deque || Family == ContainerFamily::String;
 }
 
 /// The mutating member-call shapes this unit reads, and which
@@ -107,31 +136,97 @@ llvm::StringRef mutatorName(Mutator M) {
   return "";
 }
 
-/// True when this mutator's invalidation is UNCONDITIONAL —
-/// erase/clear/resize-shrink, per [vector.modifiers]'s erase() row
-/// ("Invalidates iterators and references at or after the point of the
-/// erase"), [sequence.reqmts]'s general clear() row ("Invalidates all
-/// references, pointers, and iterators referring to the elements of
-/// a"), and resize()-shrink's own composition with erase() ("erases
-/// the last size() - sz elements"). push_back/emplace_back/insert/
-/// resize-grow are all reallocation-conditional per [vector.modifiers]'s
-/// remarks paragraph ("Causes reallocation if the new size is greater
-/// than the old capacity ... If no reallocation happens ... those at or
-/// after the insertion point ... are invalidated") and are therefore
-/// NOT read as unconditional here.
-bool invalidatesUnconditionally(Mutator M) {
-  switch (M) {
-  case Mutator::Erase:
-  case Mutator::Clear:
-  case Mutator::ResizeShrink:
-    return true;
-  case Mutator::PushBack:
-  case Mutator::EmplaceBack:
-  case Mutator::Insert:
-  case Mutator::ResizeGrow:
-    return false;
+/// One iterator local's own live/invalidated state, threaded across
+/// Body's top-level statement list the same single-pass way
+/// HeapDiscipline.cpp's walkPointer threads HeapState.
+enum class IteratorState { Live, Invalidated, ReallocationNotExcluded };
+
+/// One mutator's own effect on an iterator tracked into a container of
+/// the given Family — the three-state IteratorState transition
+/// walkIterator threads, stated once per family here rather than
+/// re-derived at each call site:
+///   - Vector: [vector.modifiers]'s erase() row ("Invalidates
+///     iterators and references at or after the point of the erase"),
+///     [sequence.reqmts]'s general clear() row, and resize()-shrink's
+///     own composition with erase() are UNCONDITIONAL (Invalidated).
+///     push_back/emplace_back/insert/resize-grow are all
+///     reallocation-conditional per [vector.modifiers]'s remarks
+///     paragraph ("Causes reallocation if the new size is greater than
+///     the old capacity ... If no reallocation happens ... those at or
+///     after the insertion point ... are invalidated") — read as
+///     ReallocationNotExcluded, not Invalidated.
+///   - NodeBased ([associative.reqmts]/[list.modifiers]): insert
+///     preserves every existing iterator (Live — no state change);
+///     erase invalidates only the ERASED element's own iterator, a
+///     distinction this unit's single-iterator-per-declaration
+///     tracking cannot separate from "some other live iterator into
+///     the same container," so erase reads as
+///     ReallocationNotExcluded, the same "cannot exclude" shape
+///     vector's own conditional mutators take; clear invalidates
+///     unconditionally (Invalidated), same as vector's.
+///   - Unordered ([unord.req]): NodeBased's own erase/clear rule,
+///     PLUS insert is ALSO ReallocationNotExcluded (a load-factor-
+///     exceeding insert triggers a rehash, invalidating every
+///     iterator — not statically excludable from the AST alone,
+///     mirroring vector's own "cannot exclude reallocation" posture
+///     for push_back/insert).
+/// resize/push_back/emplace_back never occur for NodeBased/Unordered
+/// (neither family declares those members, so mutatorOf never
+/// produces them for a container of these families) — their arms
+/// below are still total switches so this stays a fail-fast build
+/// error, never a silent fallthrough, if that ever changes.
+IteratorState mutatorEffect(Mutator M, ContainerFamily Family) {
+  switch (Family) {
+  case ContainerFamily::Vector:
+    switch (M) {
+    case Mutator::Erase:
+    case Mutator::Clear:
+    case Mutator::ResizeShrink:
+      return IteratorState::Invalidated;
+    case Mutator::PushBack:
+    case Mutator::EmplaceBack:
+    case Mutator::Insert:
+    case Mutator::ResizeGrow:
+      return IteratorState::ReallocationNotExcluded;
+    }
+    break;
+  case ContainerFamily::NodeBased:
+    switch (M) {
+    case Mutator::Insert:
+      return IteratorState::Live;
+    case Mutator::Erase:
+      return IteratorState::ReallocationNotExcluded;
+    case Mutator::Clear:
+      return IteratorState::Invalidated;
+    case Mutator::PushBack:
+    case Mutator::EmplaceBack:
+    case Mutator::ResizeGrow:
+    case Mutator::ResizeShrink:
+      return IteratorState::Invalidated;
+    }
+    break;
+  case ContainerFamily::Unordered:
+    switch (M) {
+    case Mutator::Insert:
+    case Mutator::Erase:
+      return IteratorState::ReallocationNotExcluded;
+    case Mutator::Clear:
+      return IteratorState::Invalidated;
+    case Mutator::PushBack:
+    case Mutator::EmplaceBack:
+    case Mutator::ResizeGrow:
+    case Mutator::ResizeShrink:
+      return IteratorState::Invalidated;
+    }
+    break;
+  case ContainerFamily::Deque:
+  case ContainerFamily::String:
+    // Never reached: Deque/String locals never enter walkIterator at
+    // all (familyIsRefused's own container never has an iterator
+    // tracked past isBeginOrEndCallOn — see checkIteratorInvalidation).
+    return IteratorState::Invalidated;
   }
-  return false;
+  return IteratorState::Invalidated;
 }
 
 /// True when Call is `v.<Method>(...)` — a CXXMemberCallExpr whose
@@ -199,11 +294,6 @@ bool mutatorOf(const clang::Stmt *S, const clang::VarDecl *Var,
   return false;
 }
 
-/// One iterator local's own live/invalidated state, threaded across
-/// Body's top-level statement list the same single-pass way
-/// HeapDiscipline.cpp's walkPointer threads HeapState.
-enum class IteratorState { Live, Invalidated, ReallocationNotExcluded };
-
 /// True when Init is `v.begin()`/`v.end()` for the container Var — the
 /// shape this unit seeds an iterator local from.
 bool isBeginOrEndCallOn(const clang::Expr *Init, const clang::VarDecl *Var) {
@@ -215,17 +305,29 @@ bool isBeginOrEndCallOn(const clang::Expr *Init, const clang::VarDecl *Var) {
          isMemberCallOn(Call, Var, "end");
 }
 
-/// One (iterator VarDecl, source vector VarDecl) pair from a
-/// declaration `auto it = v.begin();` (or `.end()`) directly in Body's
-/// top-level statement list.
+/// One (iterator VarDecl, source container VarDecl, source's own
+/// family) pair from a declaration `auto it = c.begin();` (or `.end()`)
+/// directly in Body's top-level statement list.
 struct IteratorDecl {
   const clang::VarDecl *Iterator;
   const clang::VarDecl *Source;
+  ContainerFamily Family;
+};
+
+/// One tracked local container: its VarDecl and its own family — the
+/// pair every collector below reads instead of a bare VarDecl list, so
+/// a Vector/NodeBased/Unordered container's own mutator rule (read
+/// through mutatorEffect) and a Deque/String container's own refusal
+/// (familyIsRefused) both travel with the VarDecl from collection
+/// through to walkIterator/checkRangeForSelfMutation.
+struct TrackedContainer {
+  const clang::VarDecl *Var;
+  ContainerFamily Family;
 };
 
 std::vector<IteratorDecl>
 iteratorCandidates(const clang::CompoundStmt &Body,
-                    const std::vector<const clang::VarDecl *> &Vectors) {
+                    const std::vector<TrackedContainer> &Containers) {
   std::vector<IteratorDecl> Found;
   for (const clang::Stmt *S : Body.body()) {
     const auto *DS = clang::dyn_cast<clang::DeclStmt>(S);
@@ -235,9 +337,9 @@ iteratorCandidates(const clang::CompoundStmt &Body,
       const auto *VD = clang::dyn_cast<clang::VarDecl>(D);
       if (!VD || !VD->hasInit())
         continue;
-      for (const clang::VarDecl *Vec : Vectors) {
-        if (isBeginOrEndCallOn(VD->getInit(), Vec)) {
-          Found.push_back({VD, Vec});
+      for (const TrackedContainer &Container : Containers) {
+        if (isBeginOrEndCallOn(VD->getInit(), Container.Var)) {
+          Found.push_back({VD, Container.Var, Container.Family});
           break;
         }
       }
@@ -394,18 +496,59 @@ void reportUsesAgainstState(
   }
 }
 
-/// Walks Body's top-level statement list for one (Iterator, Source)
-/// pair, threading IteratorState forward the same single-pass way
-/// HeapDiscipline.cpp's walkPointer threads HeapState: a mutating call
-/// on Source moves the state to Invalidated (unconditional mutators) or
-/// ReallocationNotExcluded (reallocation-conditional mutators), and
+/// Reports every use IteratorUseCollector finds in S as the Deque/
+/// String refusal named by Family — the shape a container this unit
+/// cannot read AT ALL still needs one Report call per use so the
+/// refusal is visible at the iterator's own use site (never at the
+/// container's bare declaration — see this file's header comment on
+/// "no diagnostic on declaration alone").
+void reportRefusedContainerUses(
+    const clang::Stmt *S, const clang::VarDecl *Iterator,
+    ContainerFamily Family,
+    const std::function<void(clang::SourceLocation, llvm::StringRef)>
+        &Report) {
+  IteratorUseCollector Collector(Iterator);
+  Collector.TraverseStmt(const_cast<clang::Stmt *>(S));
+  std::string Message = "undetermined: iterator-invalidation-through-" +
+                         refusedConstructName(Family).str() + "-not-derived";
+  for (const clang::CallExpr *Call : Collector.CallArguments)
+    Report(Call->getBeginLoc(),
+           "undetermined: iterator-invalidation-through-call-argument-not-"
+           "derived");
+  for (const clang::DeclRefExpr *Ref : Collector.Uses)
+    Report(Ref->getLocation(), Message);
+}
+
+/// Walks Body's top-level statement list for one (Iterator, Source,
+/// Family) triple, threading IteratorState forward the same single-pass
+/// way HeapDiscipline.cpp's walkPointer threads HeapState: a mutating
+/// call on Source moves the state per mutatorEffect(M, Family), and
 /// every subsequent deref/increment/comparison use is reported against
 /// whichever state is current at that point. Statements up to and
 /// including the iterator's own declaration are skipped — there is
-/// nothing to check before the iterator exists.
+/// nothing to check before the iterator exists. A Deque/String source
+/// (familyIsRefused) never reads a mutator effect at all — every use is
+/// reported through reportRefusedContainerUses instead, since this
+/// unit has no rule for either family's own invalidation shape.
 void walkIterator(const clang::CompoundStmt &Body, const IteratorDecl &Decl,
                    const std::function<void(clang::SourceLocation,
                                              llvm::StringRef)> &Report) {
+  if (familyIsRefused(Decl.Family)) {
+    bool PastDeclaration = false;
+    for (const clang::Stmt *S : Body.body()) {
+      if (!PastDeclaration) {
+        const auto *DS = clang::dyn_cast<clang::DeclStmt>(S);
+        if (DS)
+          for (const clang::Decl *D : DS->decls())
+            if (D == Decl.Iterator)
+              PastDeclaration = true;
+        continue;
+      }
+      reportRefusedContainerUses(S, Decl.Iterator, Decl.Family, Report);
+    }
+    return;
+  }
+
   IteratorState State = IteratorState::Live;
   llvm::StringRef MutatorLabel;
   std::string SourceName = Decl.Source->getNameAsString();
@@ -423,9 +566,7 @@ void walkIterator(const clang::CompoundStmt &Body, const IteratorDecl &Decl,
 
     Mutator M;
     if (mutatorOf(S, Decl.Source, M)) {
-      State = invalidatesUnconditionally(M)
-                  ? IteratorState::Invalidated
-                  : IteratorState::ReallocationNotExcluded;
+      State = mutatorEffect(M, Decl.Family);
       MutatorLabel = mutatorName(M);
       continue;
     }
@@ -436,47 +577,56 @@ void walkIterator(const clang::CompoundStmt &Body, const IteratorDecl &Decl,
   }
 }
 
-/// True when Range names a local vector in Vectors (after peeling
-/// casts/parens and, for a range-for's own range-init, an
-/// implicit-cast-to-reference wrapper) — returns the matching VarDecl
-/// or nullptr.
-const clang::VarDecl *
-vectorNamedBy(const clang::Expr *Range,
-              const std::vector<const clang::VarDecl *> &Vectors) {
+/// True when Range names a local tracked container in Containers (after
+/// peeling casts/parens and, for a range-for's own range-init, an
+/// implicit-cast-to-reference wrapper) — returns the matching
+/// TrackedContainer (VarDecl plus its own family) or nullopt.
+std::optional<TrackedContainer>
+containerNamedBy(const clang::Expr *Range,
+                  const std::vector<TrackedContainer> &Containers) {
   const clang::Expr *E = Range->IgnoreParenImpCasts();
   const auto *Ref = clang::dyn_cast<clang::DeclRefExpr>(E);
   if (!Ref)
-    return nullptr;
+    return std::nullopt;
   const auto *Var = clang::dyn_cast<clang::VarDecl>(Ref->getDecl());
   if (!Var)
-    return nullptr;
-  for (const clang::VarDecl *Vec : Vectors)
-    if (Vec == Var)
-      return Vec;
-  return nullptr;
+    return std::nullopt;
+  for (const TrackedContainer &Container : Containers)
+    if (Container.Var == Var)
+      return Container;
+  return std::nullopt;
 }
 
-/// True when Body contains a range-for over a local vector whose LOOP
-/// BODY also mutates that same vector — the unconditional-adjacent
-/// case the header names: a range-for's implicit begin()/end()
-/// iterators are live for the whole loop, so a mutation of the same
-/// vector inside the body invalidates the loop's own implicit iterator
-/// before its next use, the same unconditional shape a manual `it`
-/// used immediately after erase/clear/resize-shrink reads as a decided
-/// fire. Reports once per recognized mutating call found in the loop
-/// body.
+/// True when Body contains a range-for over a local container whose
+/// LOOP BODY also mutates that same container in a way its own family
+/// reads as an unconditional invalidation of the range-for's own
+/// implicit iterator (mutatorEffect(M, Family) == Invalidated) — the
+/// unconditional-adjacent case the header names: a range-for's implicit
+/// begin()/end() iterators are live for the whole loop, so such a
+/// mutation inside the body invalidates the loop's own implicit
+/// iterator before its next use, the same unconditional shape a manual
+/// `it` used immediately after erase/clear/resize-shrink reads as a
+/// decided fire. A NodeBased container's own insert (mutatorEffect
+/// Live) is NOT reported here — it preserves the range-for's own live
+/// iterator, per [associative.reqmts]/[list.modifiers]. A Deque/String
+/// source (familyIsRefused) is skipped entirely: this unit's own
+/// range-for-self-mutation reading has no rule for either family, and
+/// the range-for's own implicit iterator is never surfaced as a named
+/// local this unit could otherwise report a refusal against. Reports
+/// once per recognized mutating call found in the loop body whose
+/// effect is Invalidated.
 void checkRangeForSelfMutation(
     const clang::CompoundStmt &Body,
-    const std::vector<const clang::VarDecl *> &Vectors,
+    const std::vector<TrackedContainer> &Containers,
     const std::function<void(clang::SourceLocation, llvm::StringRef)>
         &Report) {
   for (const clang::Stmt *S : Body.body()) {
     const auto *RangeFor = clang::dyn_cast<clang::CXXForRangeStmt>(S);
     if (!RangeFor)
       continue;
-    const clang::VarDecl *Source =
-        vectorNamedBy(RangeFor->getRangeInit(), Vectors);
-    if (!Source)
+    std::optional<TrackedContainer> Source =
+        containerNamedBy(RangeFor->getRangeInit(), Containers);
+    if (!Source || familyIsRefused(Source->Family))
       continue;
     const auto *LoopBody =
         clang::dyn_cast_or_null<clang::CompoundStmt>(RangeFor->getBody());
@@ -485,10 +635,11 @@ void checkRangeForSelfMutation(
 
     for (const clang::Stmt *Inner : LoopBody->body()) {
       Mutator M;
-      if (mutatorOf(Inner, Source, M))
+      if (mutatorOf(Inner, Source->Var, M) &&
+          mutatorEffect(M, Source->Family) == IteratorState::Invalidated)
         Report(Inner->getBeginLoc(),
                ("iterator-invalidated: the iterator into " +
-                Source->getNameAsString() + " was invalidated by the " +
+                Source->Var->getNameAsString() + " was invalidated by the " +
                 mutatorName(M) + " above")
                    .str());
     }
@@ -507,7 +658,13 @@ void checkIteratorInvalidation(
   if (!Body)
     return;
 
-  std::vector<const clang::VarDecl *> Vectors;
+  // Every local container this unit tracks — Vector/NodeBased/
+  // Unordered (a rule this unit reads) and Deque/String (a named
+  // refusal) alike. No Report call happens here at the declaration:
+  // per this file's header comment, a container with no iterator ever
+  // obtained from it contributes no diagnostic on its own — every
+  // Report site below fires only at an iterator's own USE.
+  std::vector<TrackedContainer> Containers;
   for (const clang::Stmt *S : Body->body()) {
     const auto *DS = clang::dyn_cast<clang::DeclStmt>(S);
     if (!DS)
@@ -516,19 +673,15 @@ void checkIteratorInvalidation(
       const auto *VD = clang::dyn_cast<clang::VarDecl>(D);
       if (!VD)
         continue;
-      if (isLocalVectorDecl(VD))
-        Vectors.push_back(VD);
-      else if (isLocalOtherContainerDecl(VD))
-        Report(VD->getBeginLoc(),
-               "undetermined: iterator-invalidation-through-non-vector-"
-               "container-not-derived");
+      if (std::optional<ContainerFamily> Family = containerFamilyOf(VD))
+        Containers.push_back({VD, *Family});
     }
   }
 
-  for (const IteratorDecl &Decl : iteratorCandidates(*Body, Vectors))
+  for (const IteratorDecl &Decl : iteratorCandidates(*Body, Containers))
     walkIterator(*Body, Decl, Report);
 
-  checkRangeForSelfMutation(*Body, Vectors, Report);
+  checkRangeForSelfMutation(*Body, Containers, Report);
 }
 
 } // namespace clang::tidy::refined

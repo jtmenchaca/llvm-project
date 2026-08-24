@@ -175,10 +175,19 @@ bool isPlainAssignmentToVar(const clang::Stmt *S, const clang::VarDecl &Var,
   return false;
 }
 
-/// Collects every DeclRefExpr naming Var inside Root — used to find a
-/// read (Root is a statement/expression this walk treats as a read
-/// position, e.g. an if-condition or a plain assignment's RHS) or to
-/// check whether a branch assigns Var at all (Root is a branch body).
+/// Collects every DeclRefExpr naming Var inside Root that is a READ —
+/// used to find a read (Root is a statement/expression this walk
+/// treats as a read position, e.g. an if-condition or a plain
+/// assignment's RHS) or to check whether a branch assigns Var at all
+/// (Root is a branch body). Root is traversed RECURSIVELY (it may be
+/// an arbitrary nested block, not just one statement), so this
+/// collector must itself skip the LHS of any plain `Var = RHS;`/
+/// `Var = &Name;` assignment found anywhere inside Root — the same
+/// write position isPlainAssignmentToVar names at the top level —
+/// rather than reporting that DeclRefExpr as a read. Overriding the
+/// Traverse* (not Visit*) hooks for assignment lets this collector
+/// skip descending into the LHS subtree at all while still
+/// traversing the RHS for reads of Var there.
 class RefCollector : public clang::RecursiveASTVisitor<RefCollector> {
 public:
   explicit RefCollector(const clang::VarDecl &Var) : Var(Var) {}
@@ -187,9 +196,30 @@ public:
       Refs.push_back(Ref);
     return true;
   }
+  bool TraverseBinaryOperator(clang::BinaryOperator *BO) {
+    if (BO->getOpcode() == clang::BO_Assign && isVarLHS(BO->getLHS()))
+      return clang::RecursiveASTVisitor<RefCollector>::TraverseStmt(
+          BO->getRHS());
+    return clang::RecursiveASTVisitor<RefCollector>::TraverseBinaryOperator(
+        BO);
+  }
+  bool TraverseCXXOperatorCallExpr(clang::CXXOperatorCallExpr *Op) {
+    if (Op->getOperator() == clang::OO_Equal && Op->getNumArgs() == 2 &&
+        isVarLHS(Op->getArg(0)))
+      return clang::RecursiveASTVisitor<RefCollector>::TraverseStmt(
+          Op->getArg(1));
+    return clang::RecursiveASTVisitor<RefCollector>::
+        TraverseCXXOperatorCallExpr(Op);
+  }
   std::vector<const clang::DeclRefExpr *> Refs;
 
 private:
+  bool isVarLHS(const clang::Expr *E) const {
+    const auto *Ref = clang::dyn_cast<clang::DeclRefExpr>(
+        E->IgnoreParenImpCasts());
+    return Ref && Ref->getDecl() == &Var;
+  }
+
   const clang::VarDecl &Var;
 };
 
@@ -201,12 +231,140 @@ const clang::DeclRefExpr *firstRefTo(const clang::Stmt *Root,
   return Collector.Refs.empty() ? nullptr : Collector.Refs.front();
 }
 
+/// True when Param (a non-const reference parameter of some callee)
+/// is WRITTEN before any READ of it, straight-line, among Body's own
+/// top-level statements — Body is the callee's own CompoundStmt. This
+/// is exactly findFirstUninitializedRead's own read/write-ordering
+/// question, restated for a ParmVarDecl that starts the callee's body
+/// already bound to the caller's object (a parameter is never itself
+/// "uninitialized" the way a local is — the question here is only
+/// which happens first, a write or a read, since a caller passing an
+/// indeterminate object by reference needs the callee to write it
+/// before reading it, exactly the way an ordinary local does after its
+/// own first assignment). Scope: straight-line callee body only (no
+/// if/loop) — a callee whose write is inside a branch is beyond this
+/// reader's straight-line-plus-one-level scope elsewhere in this file,
+/// so it is read the same way here: false, not approximated.
+bool paramWrittenBeforeRead(const clang::CompoundStmt &CalleeBody,
+                            const clang::ParmVarDecl &Param) {
+  for (const clang::Stmt *S : CalleeBody.body()) {
+    const clang::Expr *RHS = nullptr;
+    if (isPlainAssignmentToVar(S, Param, &RHS)) {
+      // The assignment's own RHS is itself checked for a read first —
+      // `y = y + 1;` reads y before this assignment writes it.
+      return !firstRefTo(RHS, Param);
+    }
+    if (firstRefTo(S, Param))
+      return false; // a read before any write.
+  }
+  return false; // never written at all on this straight-line body.
+}
+
+/// True when S is a top-level call statement (a CallExpr, or a
+/// CallExpr wrapped in an ExprWithCleanups) whose direct callee has a
+/// definition available in this translation unit (getDirectCallee's
+/// own hasBody()) and whose argument list passes Var — peeled to a
+/// DeclRefExpr — to a non-const LVALUE-REFERENCE parameter (`T &p`,
+/// never `const T &p`, which only reads the caller's object) that
+/// paramWrittenBeforeRead confirms is written before any read inside
+/// the callee's own straight-line body. Under that shape the call
+/// itself is Var's own initializing write, by the same reasoning
+/// isPlainAssignmentToVar's RHS check applies to a direct `Var = ...;`
+/// — the callee genuinely writes Var's storage through the reference
+/// before it could read the caller's indeterminate value.
+bool isReferenceWriteBeforeReadCall(const clang::Stmt *S,
+                                    const clang::VarDecl &Var) {
+  const auto *E = clang::dyn_cast<clang::Expr>(S);
+  if (!E)
+    return false;
+  E = E->IgnoreImplicit()->IgnoreParens();
+  const auto *Call = clang::dyn_cast<clang::CallExpr>(E);
+  if (!Call)
+    return false;
+  const clang::FunctionDecl *Callee = Call->getDirectCallee();
+  if (!Callee || !Callee->hasBody())
+    return false;
+  const auto *CalleeBody =
+      clang::dyn_cast<clang::CompoundStmt>(Callee->getBody());
+  if (!CalleeBody)
+    return false;
+
+  for (unsigned I = 0; I < Call->getNumArgs() && I < Callee->getNumParams();
+       ++I) {
+    const clang::DeclRefExpr *ArgRef = clang::dyn_cast<clang::DeclRefExpr>(
+        Call->getArg(I)->IgnoreParenImpCasts());
+    if (!ArgRef || ArgRef->getDecl() != &Var)
+      continue;
+    const clang::ParmVarDecl *Param = Callee->getParamDecl(I);
+    clang::QualType ParamType = Param->getType();
+    if (!ParamType->isLValueReferenceType())
+      continue;
+    if (ParamType.getNonReferenceType().isConstQualified())
+      continue; // a const& only reads Var; it does not write it.
+    if (paramWrittenBeforeRead(*CalleeBody, *Param))
+      return true;
+  }
+  return false;
+}
+
+/// True when Arg, peeled, is `Var` (the array's own decayed pointer,
+/// naming its first element) or `Var + <anything>` (an offset from
+/// it, `buf + sizeof(buf)` being the fixture's own upper-bound shape)
+/// — either endpoint of the `[first, last)` range std::to_chars'
+/// own \range{first}{last} argument pair names.
+bool isArrayRangeEndpoint(const clang::Expr *Arg, const clang::VarDecl &Var) {
+  Arg = Arg->IgnoreParenImpCasts();
+  if (const auto *Ref = clang::dyn_cast<clang::DeclRefExpr>(Arg))
+    return Ref->getDecl() == &Var;
+  if (const auto *BinOp = clang::dyn_cast<clang::BinaryOperator>(Arg);
+      BinOp && BinOp->getOpcode() == clang::BO_Add) {
+    const auto *LHSRef = clang::dyn_cast<clang::DeclRefExpr>(
+        BinOp->getLHS()->IgnoreParenImpCasts());
+    return LHSRef && LHSRef->getDecl() == &Var;
+  }
+  return false;
+}
+
+/// True when S is `std::to_chars(<range endpoint of Var>,
+/// <range endpoint of Var>, ...)` — specifications/cpp/source/
+/// text.tex [charconv.to.chars] line 96: "All functions named
+/// to_chars convert value into a character string by successively
+/// FILLING the range [first, last)" — a pure-write library contract
+/// naming Var's own array storage as its output buffer, never reading
+/// what that storage already holds. Matched by the callee's bare
+/// identifier (the fixture's own unqualified-lookup spelling via
+/// `using namespace std;`-free `std::to_chars`, read the same
+/// identifier-only way UseAfterMove.cpp's moveArgumentIfNamesVar reads
+/// `std::move`), with both of the first two arguments recognized as
+/// one of Var's own [first, last) endpoints — the shape this unit
+/// reads as "writes Var, never reads it," so a call of this exact
+/// shape does not count as a read the way an ordinary call argument
+/// naming Var otherwise would.
+bool isToCharsFillOf(const clang::Stmt *S, const clang::VarDecl &Var) {
+  const auto *Expr = clang::dyn_cast<clang::Expr>(S);
+  if (!Expr)
+    return false;
+  const auto *Call =
+      clang::dyn_cast<clang::CallExpr>(Expr->IgnoreParenImpCasts());
+  if (!Call || Call->getNumArgs() < 2)
+    return false;
+  const clang::FunctionDecl *Callee = Call->getDirectCallee();
+  if (!Callee || !Callee->getIdentifier() ||
+      Callee->getIdentifier()->getName() != "to_chars")
+    return false;
+  return isArrayRangeEndpoint(Call->getArg(0), Var) &&
+         isArrayRangeEndpoint(Call->getArg(1), Var);
+}
+
 /// The first READ of Var among Body's top-level statements that
 /// precedes any plain assignment to Var, or nullptr once an assignment
 /// discharges it (or no read exists). An assignment's own RHS is
 /// checked for a read first (`y = f(y);` reads before it writes);
 /// the assignment target itself is a write, never a read — measured
-/// on e-lifetime.cpp's `Holder y; y = std::move(x);` row.
+/// on e-lifetime.cpp's `Holder y; y = std::move(x);` row. A
+/// std::to_chars call naming Var as its own [first, last) output range
+/// (isToCharsFillOf) is likewise a write, never a read, per that
+/// function's own library-contract citation.
 const clang::DeclRefExpr *firstPreAssignmentRead(const clang::CompoundStmt &Body,
                                                   const clang::VarDecl &Var) {
   for (const clang::Stmt *S : Body.body()) {
@@ -216,6 +374,8 @@ const clang::DeclRefExpr *firstPreAssignmentRead(const clang::CompoundStmt &Body
         return Read;
       return nullptr;
     }
+    if (isToCharsFillOf(S, Var))
+      return nullptr; // a recognized write, not a read — Var discharges here.
     if (const clang::DeclRefExpr *Read = firstRefTo(S, Var))
       return Read;
   }
@@ -322,6 +482,96 @@ BranchOutcome walkBranchForVar(const clang::Stmt *Branch,
   return Outcome;
 }
 
+/// True when Branch (a single statement or a CompoundStmt, walked at
+/// its own top level only — no nested if/loop) contains a plain
+/// `Flag = true;` assignment to Flag, a bool-typed VarDecl. The same
+/// shape isPlainAssignmentToVar reads for Var, applied to a boolean
+/// flag's own true-literal assignment.
+bool assignsTrueTo(const clang::Stmt *Branch, const clang::VarDecl &Flag) {
+  if (!Branch)
+    return false;
+  auto isTrueAssignTo = [&Flag](const clang::Stmt *S) {
+    const clang::Expr *RHS = nullptr;
+    if (!isPlainAssignmentToVar(S, Flag, &RHS))
+      return false;
+    const auto *BL =
+        clang::dyn_cast<clang::CXXBoolLiteralExpr>(RHS->IgnoreParenImpCasts());
+    return BL && BL->getValue();
+  };
+  if (const auto *Compound = clang::dyn_cast<clang::CompoundStmt>(Branch)) {
+    for (const clang::Stmt *S : Compound->body())
+      if (isTrueAssignTo(S))
+        return true;
+    return false;
+  }
+  return isTrueAssignTo(Branch);
+}
+
+/// True when Branch (straight-line, no nested if/loop — branchReadable
+/// already confirms this at the call site) contains a plain assignment
+/// to Var anywhere at its own top level, regardless of Var's own RHS
+/// value — the same "does this branch assign Var at all" question
+/// BranchOutcome::Assigns answers, restated as a standalone predicate
+/// since the flag-guard recognizer below needs it without the rest of
+/// walkBranchForVar's read-tracking machinery.
+bool assignsVarAnywhere(const clang::Stmt *Branch, const clang::VarDecl &Var) {
+  if (!Branch)
+    return false;
+  auto isAssignTo = [&Var](const clang::Stmt *S) {
+    const clang::Expr *RHS = nullptr;
+    return isPlainAssignmentToVar(S, Var, &RHS);
+  };
+  if (const auto *Compound = clang::dyn_cast<clang::CompoundStmt>(Branch)) {
+    for (const clang::Stmt *S : Compound->body())
+      if (isAssignTo(S))
+        return true;
+    return false;
+  }
+  return isAssignTo(Branch);
+}
+
+/// True when Cond is a bare read of a bool-typed local Flag (`if
+/// (initialized)`), and Body's own top-level statement list carries an
+/// EARLIER single-level if whose THEN branch both assigns Var
+/// (assignsVarAnywhere) and sets Flag true (assignsTrueTo), while its
+/// ELSE branch (absent counts as not setting it) never sets Flag true.
+/// Under that shape, Flag can only read true on a path where Var was
+/// also assigned — Flag IS the initialization state made a value, the
+/// same reading C1.guard's own header comment gives std::optional's
+/// has_value(). A read of Var inside Cond's own THEN branch is
+/// therefore admitted: Flag's truth already proves Var was written,
+/// independent of this file's ordinary straight-line Assigned
+/// tracking. Scope: ONE flag, ONE earlier if, straight-line branches
+/// only — a nested form on either the seeding or the guarding if falls
+/// through to the ordinary (undetermined-if-unread) tracking instead
+/// of being approximated.
+bool boolFlagGuardsVar(const clang::CompoundStmt &Body,
+                       const clang::Expr *Cond, const clang::Stmt *GuardIf,
+                       const clang::VarDecl &Var) {
+  const auto *Ref =
+      clang::dyn_cast<clang::DeclRefExpr>(Cond->IgnoreParenImpCasts());
+  if (!Ref)
+    return false;
+  const auto *Flag = clang::dyn_cast<clang::VarDecl>(Ref->getDecl());
+  if (!Flag || !Flag->getType().getCanonicalType()->isBooleanType())
+    return false;
+
+  for (const clang::Stmt *S : Body.body()) {
+    if (S == GuardIf)
+      break; // only an EARLIER if seeds the flag-guard relationship.
+    const auto *If = clang::dyn_cast<clang::IfStmt>(S);
+    if (!If)
+      continue;
+    if (!branchReadable(If->getThen()) || !branchReadable(If->getElse()))
+      continue;
+    if (assignsTrueTo(If->getThen(), *Flag) &&
+        assignsVarAnywhere(If->getThen(), Var) &&
+        !assignsTrueTo(If->getElse(), *Flag))
+      return true;
+  }
+  return false;
+}
+
 /// Walks Body's own top-level statement list for Var (declared without
 /// an initializer, address never taken, scalar/pointer-typed —
 /// callers filter to that shape before calling this), reporting the
@@ -334,14 +584,65 @@ BranchOutcome walkBranchForVar(const clang::Stmt *Branch,
 /// stops this walk from reading past that if at all (returns whatever
 /// it already found, i.e. nothing beyond the nested form) — this
 /// reader does not attempt a shape beyond straight-line-plus-one-level,
-/// mirroring localVarWindowAtUse's own decline list.
+/// mirroring localVarWindowAtUse's own decline list. A DeclStmt
+/// declaring some OTHER local is itself a read position: that other
+/// local's own initializer expression (`int32_t copy = x;`) is checked
+/// for a read of Var the same way an if-condition or an assignment's
+/// RHS is — the newly-declared name itself never assigns Var (only a
+/// plain `Var = ...;` statement does), so this only adds a read check,
+/// never a write.
 const clang::DeclRefExpr *findFirstUninitializedRead(
     const clang::CompoundStmt &Body, const clang::VarDecl &Var) {
   bool Assigned = false;
 
   for (const clang::Stmt *S : Body.body()) {
-    if (clang::isa<clang::DeclStmt>(S))
+    // A bare nested block `{ ...; Var = ...; }` — not attached to an
+    // if/loop, so it runs UNCONDITIONALLY, unlike an if's own
+    // then/else arm. walkBranchForVar already reads exactly this
+    // straight-line "does this branch assign Var, and does it read Var
+    // first" question for an if's arm; a plain CompoundStmt at Body's
+    // own top level is the same shape, just unconditionally executed
+    // rather than gated by a condition. Reading it here — rather than
+    // falling through to the generic firstRefTo(S, Var) below, which
+    // finds no LHS-of-assignment read inside it (RefCollector already
+    // skips that position) but also never sets Assigned — is what
+    // C2.scope/C8.scope need: `int *p; { int x = 7; p = &x; }
+    // return *p;` assigns p inside the nested block, so the return's
+    // own read of p is NOT a pre-assignment read (LocalEscape.cpp owns
+    // the real defect there — p is assigned, then dangling, not
+    // uninitialized). Without this branch, the missing Assigned update
+    // left every such read misreported as uninitialized-read alongside
+    // LocalEscape's own correct local-escape finding on the identical
+    // site.
+    if (const auto *Nested = clang::dyn_cast<clang::CompoundStmt>(S)) {
+      BranchOutcome NestedOutcome = walkBranchForVar(Nested, Var, Assigned);
+      if (!Assigned && NestedOutcome.Read)
+        return NestedOutcome.Read;
+      Assigned = Assigned || NestedOutcome.Assigns;
       continue;
+    }
+
+    if (const auto *DS = clang::dyn_cast<clang::DeclStmt>(S)) {
+      // A DeclStmt declares a NEW name; it can never itself assign Var
+      // (only a plain `Var = ...;` statement, handled below, does
+      // that) — but a declared VarDecl's own initializer is a read
+      // position exactly like an if-condition or an assignment's RHS:
+      // `int32_t copy = x;` reads x through copy's own Init expression.
+      // Every declared VarDecl in this DeclStmt is checked (a
+      // multi-declarator DeclStmt, `int a = x, b = y;`, reads each
+      // initializer in source order).
+      if (!Assigned) {
+        for (const clang::Decl *D : DS->decls()) {
+          const auto *DeclaredVar = clang::dyn_cast<clang::VarDecl>(D);
+          if (!DeclaredVar || !DeclaredVar->hasInit())
+            continue;
+          if (const clang::DeclRefExpr *Read =
+                  firstRefTo(DeclaredVar->getInit(), Var))
+            return Read;
+        }
+      }
+      continue;
+    }
 
     const clang::Expr *RHS = nullptr;
     if (isPlainAssignmentToVar(S, Var, &RHS)) {
@@ -349,6 +650,16 @@ const clang::DeclRefExpr *findFirstUninitializedRead(
         if (const clang::DeclRefExpr *Read = firstRefTo(RHS, Var))
           return Read;
       }
+      Assigned = true;
+      continue;
+    }
+
+    // A call passing Var by reference to a callee that writes the
+    // corresponding parameter before reading it (isReferenceWriteBeforeReadCall)
+    // is Var's own initializing write, the same discharge a plain
+    // `Var = ...;` gives — the callee's own body, not this statement's
+    // syntax, proves the reference is written before read.
+    if (!Assigned && isReferenceWriteBeforeReadCall(S, Var)) {
       Assigned = true;
       continue;
     }
@@ -363,6 +674,26 @@ const clang::DeclRefExpr *findFirstUninitializedRead(
       // this local at all rather than approximate past it.
       if (!branchReadable(If->getThen()) || !branchReadable(If->getElse()))
         return nullptr;
+
+      // A boolean flag proven to read true only on a path where Var was
+      // already assigned (boolFlagGuardsVar) admits every read inside
+      // this if's own THEN branch outright — Cond's own truth already
+      // proves Var initialized, independent of Assigned's ordinary
+      // straight-line tracking. Only the guarded THEN branch is
+      // admitted this way; the ELSE branch (and anything past the if
+      // when only one arm assigns Var) still needs Var proven assigned
+      // some other way.
+      if (!Assigned && boolFlagGuardsVar(Body, If->getCond(), If, Var)) {
+        BranchOutcome ElseOnly = walkBranchForVar(If->getElse(), Var, Assigned);
+        if (ElseOnly.Read)
+          return ElseOnly.Read;
+        // The THEN branch is admitted by the flag guard itself (Var is
+        // proven assigned whenever this branch runs); Assigned only
+        // advances past the if when the ELSE arm ALSO assigns Var — the
+        // same both-arms-join rule the ordinary path takes below.
+        Assigned = Assigned || ElseOnly.Assigns;
+        continue;
+      }
 
       BranchOutcome ThenOutcome =
           walkBranchForVar(If->getThen(), Var, Assigned);

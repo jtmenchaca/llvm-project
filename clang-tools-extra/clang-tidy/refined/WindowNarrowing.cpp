@@ -7,7 +7,10 @@
 //===----------------------------------------------------------------------===//
 
 #include "WindowNarrowing.h"
+#include "ChronoDurationWindow.h"
+#include "DeclNames.h"
 #include "FloatPremise.h"
+#include "StringMethodWindows.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/Expr.h"
@@ -523,6 +526,56 @@ assignedValueWindow(clang::ASTContext &Context, const clang::Expr *RHS,
     return std::nullopt;
   }
 
+  // `d.count()` on a std::chrono::duration receiver
+  // ([time.duration.observer]): the receiver's own SOURCE window, at
+  // the receiver's own Period, read exactly (no rounding, no clamping)
+  // — ChronoDurationWindow.h's own chronoDurationCountWindow, the
+  // temporal lane's sourceWindowOf derivation exported for exactly this
+  // gap (this branch previously declined every callee but std::stoi
+  // unconditionally, so a `.count()` RHS never reached any
+  // duration-aware reading — A13's own `int32_t count =
+  // static_cast<int32_t>(d.count());` rows). Checked BEFORE the
+  // CXXMemberCallExpr is narrowed to a plain CallExpr below, since
+  // CXXMemberCallExpr IS-A CallExpr and `.count()`'s own
+  // getDirectCallee() would otherwise fall through to the std::stoi
+  // check and decline. A non-duration member call, or a duration
+  // receiver whose own source is not one of ChronoDurationWindow.h's
+  // recognized shapes, falls through to the plain-call check below
+  // unchanged (chronoDurationCountWindow's own decline is silent by
+  // design — see that header's own doc comment).
+  if (const auto *MemberCall = clang::dyn_cast<clang::CXXMemberCallExpr>(
+          RHS->IgnoreParenImpCasts())) {
+    const clang::CXXMethodDecl *Method = MemberCall->getMethodDecl();
+    if (Method && simpleName(Method) == "count") {
+      if (std::optional<SignedWindow> Counted = chronoDurationCountWindow(
+              Context, MemberCall->getImplicitObjectArgument(), Body))
+        return Counted;
+    }
+  }
+
+  // `.size()`/find-family calls on a std::string receiver
+  // ([string.capacity]/[string.find]): StringMethodWindows.h's own
+  // stringMethodResultWindow, the string-method twin of
+  // chronoDurationCountWindow's own gap just above (this branch
+  // previously had a `.size()` arm reading ONLY literalInitElementCount,
+  // which never terminates on a bare StringLiteral initializer, and no
+  // arm at all for find/rfind/find_first_of/find_last_of/
+  // find_first_not_of/find_last_not_of — so `std::string s = "AA";
+  // s.size()` and every find-family result fell through undetermined,
+  // A3.xfer.length's/A3.xfer.search's own rows). Checked BEFORE the
+  // CXXMemberCallExpr is narrowed to a plain CallExpr below, the SAME
+  // ordering the `.count()` branch above already takes ahead of it,
+  // since CXXMemberCallExpr IS-A CallExpr. A non-string member call, or
+  // a call shape stringMethodResultWindow does not recognize, falls
+  // through to the plain-call check below unchanged (that function's own
+  // decline is silent by design — see its own header doc comment).
+  if (const auto *MemberCall = clang::dyn_cast<clang::CXXMemberCallExpr>(
+          RHS->IgnoreParenImpCasts())) {
+    if (std::optional<SignedWindow> Result =
+            stringMethodResultWindow(MemberCall))
+      return Result;
+  }
+
   // A conversion call's own IMAGE: `std::stoi(<text>)` returns an int
   // wherever it returns at all ([string.conversions] — the converted
   // value, throwing when the text holds none), so the contributed
@@ -894,6 +947,59 @@ bool applyEarlyReturnFallThroughBound(const clang::Expr *Cond,
   }
 }
 
+/// True when Use sits textually inside Cond's own source range — the
+/// SAME-CONDITION case guardedParamWindowAtUse's THEN-branch/early-return
+/// enclosures do not cover: a use inside the `if`'s own condition
+/// expression, rather than inside either branch (B1.keep.offset's own
+/// `n + k <= 150` conjunct, itself part of the very `if` whose earlier
+/// conjuncts establish n's and k's own bounds).
+bool conditionContainsUse(const clang::Expr *Cond, clang::SourceRange UseRange) {
+  return Cond->getSourceRange().fullyContains(UseRange);
+}
+
+/// Narrows Window by every `&&`-conjunct of Cond that Use's own
+/// short-circuit evaluation ALREADY DEPENDS ON — every leaf strictly to
+/// Use's LEFT within the same top-level `&&` chain, plus (when Use sits
+/// inside one leaf rather than being a leaf boundary itself) that
+/// leaf's own left siblings. `&&`'s evaluation order is left-to-right
+/// with the right operand evaluated only when the left is true
+/// ([expr.log.and]), so every earlier conjunct of a `&&` chain
+/// genuinely holds by the time a later conjunct (or a subexpression
+/// inside one) runs — the same guarantee THEN-branch enclosure states
+/// for a condition that has already finished evaluating TRUE, extended
+/// here to a still-evaluating condition's own later conjuncts. A
+/// leaf Use sits OUTSIDE entirely (Use is not textually inside Cond at
+/// all) narrows nothing, the caller's own guard against that already
+/// having been checked by conditionContainsUse. An `||` (or any other
+/// non-`&&` compound) stops the recursion at that node: no conjunct
+/// past it is unconditionally dominated, mirroring
+/// narrowOperandByCondition's own decline shape for a non-`&&` node.
+void narrowByLeftConjunctsOfUse(const clang::Expr *Cond,
+                                const clang::ParmVarDecl *Param,
+                                clang::SourceRange UseRange,
+                                SignedWindow &Window) {
+  const auto *Bin =
+      clang::dyn_cast<clang::BinaryOperator>(Cond->IgnoreParenImpCasts());
+  if (!Bin || Bin->getOpcode() != clang::BO_LAnd)
+    return;
+  const clang::Expr *Left = Bin->getLHS();
+  const clang::Expr *Right = Bin->getRHS();
+  if (conditionContainsUse(Right, UseRange)) {
+    // Use sits inside the RIGHT conjunct: the LEFT conjunct as a whole
+    // already dominates (it ran and held TRUE before the right side
+    // ever started), and any further left-conjunct structure nested
+    // inside the right conjunct is read by recursing into it.
+    narrowWindowByCondition(Left, Param, Window);
+    narrowByLeftConjunctsOfUse(Right, Param, UseRange, Window);
+    return;
+  }
+  if (conditionContainsUse(Left, UseRange)) {
+    // Use sits inside the LEFT conjunct itself — recurse further left;
+    // the right conjunct has not run yet and states nothing here.
+    narrowByLeftConjunctsOfUse(Left, Param, UseRange, Window);
+  }
+}
+
 } // namespace
 
 std::optional<SignedWindow>
@@ -929,6 +1035,19 @@ guardedParamWindowAtUse(const clang::ParmVarDecl &Param,
     // since this reader is called per-use rather than while walking.
     if (If->getThen() && dominatesUse(If->getThen())) {
       narrowWindowByCondition(If->getCond(), &Param, Window);
+      continue;
+    }
+
+    // SAME-CONDITION enclosure: Use sits inside this if's own condition
+    // expression rather than either branch — an addition inside a LATER
+    // `&&`-conjunct of the same guard that establishes the fact
+    // (B1.keep.offset's own `n + k <= 150`, the last conjunct of a
+    // chain that bounds n and k earlier in the SAME condition). Every
+    // conjunct Use's own short-circuit evaluation already depends on
+    // narrows Window here, even though the condition as a whole has not
+    // finished evaluating true yet.
+    if (conditionContainsUse(If->getCond(), UseRange)) {
+      narrowByLeftConjunctsOfUse(If->getCond(), &Param, UseRange, Window);
       continue;
     }
 

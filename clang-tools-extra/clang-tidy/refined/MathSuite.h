@@ -100,7 +100,18 @@ class KernelSeam;
 ///    log10 over a window straddling or at 0 report the math.2 domain
 ///    outcome instead of asking the seam: "determined: log-domain-
 ///    error (zero or negative argument; math_errhandling's pole/
-///    domain-error convention)".
+///    domain-error convention)". An unguarded sin/cos operand still
+///    reports the same "undetermined: math-operand-window-not-derived"
+///    every other name here reports for a non-finite-window operand —
+///    even though the whole-domain [-1, 1] union {NaN} fact IS
+///    derivable for sin/cos with no operand window at all (see
+///    mathCallImage below): this loop only ever prints a diagnostic
+///    sentence or records a plain FloatWindow, neither of which can
+///    carry a NaN-admitting set, so printing the fact here would be a
+///    diagnostic with no containment judge consuming it — a position
+///    moved between two non-determining buckets, not an actual
+///    determination. mathCallImage exposes the fact for a real
+///    consumer (DeclaredJudgment's float containment ladder) instead.
 ///  - math.1: std::hypot(x, y) (2-argument only; the 3-argument
 ///    c.math.hypot3 overload is not read) over two finite FloatWindows
 ///    asks the kernel seam's kernel_transfer with op "js.hypot" (the
@@ -162,6 +173,48 @@ noSeamMathCallWindow(clang::ASTContext &Context, const clang::CompoundStmt &Body
                       const clang::CallExpr *Call,
                       const std::vector<const clang::Expr *>
                           &EnclosingConditions);
+
+/// A recognized <cmath> call's result set stated as a finite FloatWindow
+/// PLUS whether NaN is also a member — the one shape noSeamMathCallWindow
+/// itself cannot carry, since FloatWindow's own invariant (FloatPremise.h)
+/// is both endpoints finite. Today the only producer is mathCallImage's
+/// own sin/cos branch below; AdmitsNaN is false for every other caller's
+/// use of this struct (a plain FloatWindow lifted in, NaN excluded) so a
+/// consumer can treat Window as the exact answer whenever AdmitsNaN is
+/// false, and as "Window union {NaN}" whenever it is true.
+struct FloatImage {
+  FloatWindow Window;
+  bool AdmitsNaN;
+};
+
+/// std::sin/std::cos's result set over ANY double operand — finite,
+/// +-infinity, or NaN — read WITHOUT any diagnostic and WITHOUT any
+/// kernel ask, the same no-diagnostic composition noSeamMathCallWindow
+/// itself is. This is the one answer in the whole suite that needs NO
+/// operand window at all: [c.math] (numerics.tex's \rSec1[c.math],
+/// "Mathematical functions for floating-point types") declares
+/// std::sin/std::cos over the WHOLE floating-point-type domain, not a
+/// domain-restricted subset the way std::sqrt/std::log are, so every
+/// double is a valid argument regardless of whether floatOperandWindow
+/// can read a finite bound for it. NaN propagates from a NaN or
+/// infinite argument (IEEE 754's own NaN-propagation rule: any
+/// operation on a NaN operand yields NaN, and the C library's
+/// convention for sin/cos of +-infinity is the same NaN result, since
+/// the pole at infinity has no defined angle), and every FINITE
+/// argument's image is bounded to the closed interval [-1, 1] by sin
+/// and cos's own mathematical definition. So the answer is always
+/// FloatWindow{-1.0, 1.0} with AdmitsNaN true, independent of the
+/// operand's own window — a fully determined fact, computed locally,
+/// with no consumer wired to it yet: nothing in this unit prints or
+/// records it (see checkMathSuite's own comment on why an unguarded
+/// sin/cos operand still falls through to the plain undetermined
+/// decline); a future caller composing a containment judgment over a
+/// NaN-admitting declared set is the intended consumer. Declines
+/// (std::nullopt) for every recognized name other than sin/cos, and
+/// for a sin/cos call with an argument count other than one — the same
+/// recognition/arity floor every other reader in this unit draws.
+std::optional<FloatImage>
+mathCallImage(const clang::CallExpr *Call);
 
 } // namespace clang::tidy::refined
 
