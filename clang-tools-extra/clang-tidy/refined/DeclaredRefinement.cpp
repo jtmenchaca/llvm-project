@@ -1,12 +1,5 @@
-//===----------------------------------------------------------------------===//
-//
-// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
-// See https://llvm.org/LICENSE.txt for license information.
-// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//
-//===----------------------------------------------------------------------===//
-
 #include "DeclaredRefinement.h"
+#include "FloatPremise.h"
 #include "RefinedWindows.h"
 #include "WindowNarrowing.h"
 #include "clang/AST/APValue.h"
@@ -131,6 +124,14 @@ integralArgumentValue(const clang::TemplateArgument &Arg) {
   llvm::APSInt Value = Arg.getAsIntegral();
   if (Value.getSignificantBits() > 64)
     return std::nullopt;
+  // `rfl::EqualTo<true>` deduces `_value` as bool, so the argument is a
+  // ONE-BIT APSInt whose sign bit is the value bit — sign-extending it
+  // reads true as -1. [conv.prom]/6: a bool prvalue converts to int as
+  // false → 0, true → 1, which is the value every reader below expects,
+  // so a boolean-typed argument is read zero-extended.
+  if (!Arg.getIntegralType().isNull() &&
+      Arg.getIntegralType()->isBooleanType())
+    return Value.getBoolValue() ? 1 : 0;
   return Value.getSExtValue();
 }
 
@@ -516,6 +517,21 @@ std::optional<clang::QualType> peelStdOptional(clang::QualType QT) {
   return Args[0].getAsType();
 }
 
+/// QT's own spelled TYPE NAME, as clang's printer states it — a
+/// `using Age = rfl::Validator<...>` typedef prints "Age" (the
+/// printer keeps a typedef's sugar by default; it does not desugar to
+/// the canonical `rfl::Validator<int32_t, ...>` form), the same
+/// spelling a declaration `Age age;`'s own source reads. Returns the
+/// FIRST WORD of that printed spelling (QualType::getAsString can
+/// trail a qualifier — "const Age", "Age &" for a reference parameter
+/// — never part of the alias identifier itself) so a qualified or
+/// reference-typed declared position still names its bare alias.
+std::string declaredAliasSpelling(clang::QualType QT) {
+  std::string Spelled = QT.getAsString();
+  size_t Space = Spelled.find(' ');
+  return Space == std::string::npos ? Spelled : Spelled.substr(0, Space);
+}
+
 /// Reads QT as an `rfl::Validator<T, C0, C1, ...>` declaration (a
 /// resolved Pattern alias to one, per asTemplateSpecialization's own
 /// one-layer peel — Pattern.hpp:13-14 IS an alias to Validator<...>),
@@ -532,14 +548,21 @@ std::optional<clang::QualType> peelStdOptional(clang::QualType QT) {
 /// absence arm, worn out of band exactly as the TS/Python adapters' own
 /// `.optional()`/`Optional[...]` cells describe, never folded into
 /// Constraints as a set member. Returns nullopt when QT is neither shape
-/// (with or without an optional wrapper).
+/// (with or without an optional wrapper). The recognized result's
+/// AliasName is QT's OWN spelling (declaredAliasSpelling) — read at
+/// THIS call's own QT, before peelStdOptional's recursion descends to
+/// Inner's type, so a `std::optional<Age>` position still names "Age"
+/// (Inner's own recursive call would otherwise read "optional" off
+/// std::optional's own desugared spelling instead).
 std::optional<DeclaredRefinement> readValidator(clang::ASTContext &Context,
                                                  clang::QualType QT,
                                                  clang::SourceRange Range) {
   if (std::optional<clang::QualType> Inner = peelStdOptional(QT)) {
     std::optional<DeclaredRefinement> Found = readValidator(Context, *Inner, Range);
-    if (Found)
+    if (Found) {
       Found->Absent = true;
+      Found->AliasName = declaredAliasSpelling(QT);
+    }
     return Found;
   }
 
@@ -566,6 +589,7 @@ std::optional<DeclaredRefinement> readValidator(clang::ASTContext &Context,
     DeclaredRefinement Found;
     Found.Range = Range;
     Found.UnderlyingTypeSpelling = "std::string";
+    Found.AliasName = declaredAliasSpelling(QT);
     Found.Constraints.push_back(Literal);
     return Found;
   }
@@ -581,6 +605,7 @@ std::optional<DeclaredRefinement> readValidator(clang::ASTContext &Context,
   Found.Range = Range;
   Found.UnderlyingType = Args[0].getAsType();
   Found.UnderlyingTypeSpelling = Found.UnderlyingType.getAsString();
+  Found.AliasName = declaredAliasSpelling(QT);
 
   // Validator.hpp:22, `template <class T, class V, class... Vs>`: T is
   // Args[0] (read above), V is the one named parameter, Vs... is every
@@ -702,8 +727,30 @@ bool declinesFloatWindowSeed(clang::QualType UnderlyingType,
   // single LiteralConstraint — never a NumericBound — so this branch
   // is unreachable for that case; the null check stands as the
   // explicit guard against ever dereferencing an empty QualType.
-  if (UnderlyingType.isNull() || !UnderlyingType->isIntegerType())
-    return true;
+  if (UnderlyingType.isNull() || !UnderlyingType->isIntegerType()) {
+    // A CLOSED (or one-sided) real-valued bound is read at every
+    // judgment site by declaredFloatWindow (DeclaredJudgment.cpp), so
+    // nothing is left undetermined at the declaration itself and no
+    // report is due; a closed two-sided window also records into the
+    // float hover sink, the float twin of the integer record below.
+    // Only an OPEN (Exclusive) real bound remains the judge's own
+    // stated decline (no invented epsilon), so only that shape still
+    // returns true for the caller's not-seeded sentence.
+    bool AnyOpen = false;
+    for (const DeclaredConstraint &Constraint : Constraints) {
+      const NumericBound *Bound = std::get_if<NumericBound>(&Constraint);
+      if (Bound && Bound->Open)
+        AnyOpen = true;
+    }
+    if (AnyOpen)
+      return true;
+    if (Lo && Hi)
+      recordRefinedFloatWindow(Range,
+                               FloatWindow{static_cast<double>(*Lo),
+                                           static_cast<double>(*Hi)},
+                               Sort.str());
+    return false;
+  }
   if (Lo && Hi)
     recordRefinedWindow(Range, SignedWindow{*Lo, *Hi}, Sort.str());
   return false;
@@ -771,7 +818,26 @@ declaredNumericWindow(clang::ASTContext &Context, clang::QualType UnderlyingType
   std::optional<int64_t> Lo;
   std::optional<int64_t> Hi;
   bool Found = false;
+  // The values an rfl::NotEqualTo<N> excludes. A hole in the middle of a
+  // window is not a window, so an exclusion is applied only where it
+  // moves an EDGE (`NotEqualTo<false>` on bool's own [0, 1] leaves
+  // exactly [1, 1]) — the same edge-only reading applyComparisonBound's
+  // BO_NE arm already takes over a flowing window.
+  std::vector<int64_t> Excluded;
   for (const DeclaredConstraint &Constraint : Constraints) {
+    if (const EqualityConstraint *Eq =
+            std::get_if<EqualityConstraint>(&Constraint)) {
+      Found = true;
+      if (Eq->Negated) {
+        Excluded.push_back(Eq->Threshold);
+        continue;
+      }
+      // `rfl::EqualTo<N>` admits the single value N — it pins BOTH
+      // sides, exactly what `Minimum<N>` and `Maximum<N>` together say.
+      Lo = Lo ? std::max(*Lo, Eq->Threshold) : Eq->Threshold;
+      Hi = Hi ? std::min(*Hi, Eq->Threshold) : Eq->Threshold;
+      continue;
+    }
     const NumericBound *Bound = std::get_if<NumericBound>(&Constraint);
     if (!Bound)
       continue;
@@ -788,12 +854,31 @@ declaredNumericWindow(clang::ASTContext &Context, clang::QualType UnderlyingType
   }
   if (!Found)
     return std::nullopt;
-  if (Lo && Hi)
-    return SignedWindow{*Lo, *Hi};
-  std::optional<SignedWindow> TypeWindow = signedIntegerWindow(Context, UnderlyingType);
-  if (!TypeWindow)
-    return std::nullopt;
-  return SignedWindow{Lo.value_or(TypeWindow->Lo), Hi.value_or(TypeWindow->Hi)};
+  std::optional<SignedWindow> Window;
+  if (Lo && Hi) {
+    Window = SignedWindow{*Lo, *Hi};
+  } else {
+    std::optional<SignedWindow> TypeWindow =
+        signedIntegerWindow(Context, UnderlyingType);
+    if (!TypeWindow)
+      return std::nullopt;
+    Window = SignedWindow{Lo.value_or(TypeWindow->Lo),
+                          Hi.value_or(TypeWindow->Hi)};
+  }
+  bool Changed = true;
+  while (Changed && Window->Lo <= Window->Hi) {
+    Changed = false;
+    for (int64_t Value : Excluded) {
+      if (Value == Window->Lo) {
+        Window->Lo++;
+        Changed = true;
+      } else if (Value == Window->Hi) {
+        Window->Hi--;
+        Changed = true;
+      }
+    }
+  }
+  return Window;
 }
 
 void checkDeclaredRefinements(
@@ -822,11 +907,11 @@ void checkDeclaredRefinements(
                                Refinement.UnderlyingTypeSpelling,
                                Refinement.Constraints)) {
       Message +=
-          "; undetermined: float-open-bound-window-not-seeded (a numeric "
-          "bound was recognized on a non-integer underlying type; "
-          "RefinedWindows.h's SignedWindow is an integer pair, and the "
-          "open-bound ±1 tightening is not valid arithmetic for a "
-          "real-valued threshold, so no window is seeded for this field)";
+          "; undetermined: float-open-bound-window-not-seeded (an open "
+          "(Exclusive) bound on a non-integer underlying type has no "
+          "integer ±1 tightening and no invented epsilon, so no window is "
+          "seeded for this field; closed and one-sided real-valued bounds "
+          "are read at each judgment site by declaredFloatWindow)";
     }
 
     Report(Refinement.Range.getBegin(), Message);

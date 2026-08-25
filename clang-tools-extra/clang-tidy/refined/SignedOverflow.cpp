@@ -1,11 +1,3 @@
-//===----------------------------------------------------------------------===//
-//
-// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
-// See https://llvm.org/LICENSE.txt for license information.
-// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//
-//===----------------------------------------------------------------------===//
-
 #include "SignedOverflow.h"
 #include "RefinedWindows.h"
 #include "RelationalFacts.h"
@@ -51,6 +43,100 @@ bool fitsInsideResultWindow(const SignedWindow &Derived,
   return Derived.Lo >= Result.Lo && Derived.Hi <= Result.Hi;
 }
 
+/// True when Function is never callable from outside this ONE
+/// translation unit — the only "module-private" this single-file
+/// checker can ever confirm, since refined-check analyzes one .cpp at
+/// a time with no cross-TU linking model at all: every call this
+/// checker could EVER see already lives in the same TU whenever
+/// Function carries no separate prior declaration (a header-declared
+/// prototype would mean an unseen TU could call it too) and its
+/// linkage is not external-and-separately-declared. Gated narrowly on
+/// "this is the function's only declaration, defined right here" —
+/// isThisDeclarationADefinition() plus no earlier redeclaration in the
+/// chain — rather than trying to model dllexport/visibility attributes
+/// this checker has no other use for.
+bool isCallSiteVisibleEverywhere(const clang::FunctionDecl *Function) {
+  if (!Function->isThisDeclarationADefinition())
+    return false;
+  for (const clang::FunctionDecl *Redecl : Function->redecls()) {
+    if (Redecl != Function)
+      return false; // a separate prior declaration exists — an unseen
+                     // TU could hold its own call through that
+                     // declaration, invisible to this walk.
+  }
+  return true;
+}
+
+/// The JOIN of every call site's own argument window for Param's own
+/// position, over every direct call to Param's enclosing function
+/// found anywhere in this translation unit — the caller-side fact
+/// A1.xfer.call's own incrementer row states: `incrementer(3)` and
+/// `incrementer(200)` are the ONLY two ways this TU ever calls
+/// incrementer, so a standalone walk of incrementer's OWN body (`return
+/// n + 1;`, no enclosing guard on n at all) is sound to seed n's window
+/// at the HULL of those two call sites' own argument windows ([3, 200])
+/// rather than n's full declared-type range — the union bounds every
+/// value n could actually hold, the same "the branch may or may not
+/// run, so admit either" hull reasoning joinWindows already states for
+/// a conditional assignment, restated here for a conditional CALLER
+/// instead of a conditional branch. Declines (returns std::nullopt)
+/// unless isCallSiteVisibleEverywhere confirms this TU sees every
+/// possible caller, unless at least one call site exists, and unless
+/// EVERY found call site's own argument at Param's position is itself
+/// a plain integer literal (the one shape this reader states rather
+/// than approximates — a non-literal argument's own window would need
+/// this same caller's context threaded through again, an unbounded
+/// recursion this reader does not attempt).
+std::optional<SignedWindow> callerJoinedParamWindow(
+    const clang::ParmVarDecl &Param) {
+  const auto *Function =
+      clang::dyn_cast<clang::FunctionDecl>(Param.getDeclContext());
+  if (!Function || !isCallSiteVisibleEverywhere(Function))
+    return std::nullopt;
+  unsigned Index = Param.getFunctionScopeIndex();
+  clang::ASTContext &Context = Param.getASTContext();
+
+  class CallSiteCollector
+      : public clang::RecursiveASTVisitor<CallSiteCollector> {
+  public:
+    CallSiteCollector(const clang::FunctionDecl &Callee, unsigned Index)
+        : Callee(Callee), Index(Index) {}
+    bool VisitCallExpr(clang::CallExpr *Call) {
+      const clang::FunctionDecl *Direct = Call->getDirectCallee();
+      if (!Direct || Direct->getCanonicalDecl() != Callee.getCanonicalDecl())
+        return true;
+      if (Index >= Call->getNumArgs()) {
+        Ok = false;
+        return false;
+      }
+      std::optional<int64_t> Literal = integerLiteralValue(
+          Call->getArg(Index)->IgnoreParenImpCasts());
+      if (!Literal) {
+        Ok = false;
+        return false;
+      }
+      Arguments.push_back(*Literal);
+      return true;
+    }
+    const clang::FunctionDecl &Callee;
+    unsigned Index;
+    std::vector<int64_t> Arguments;
+    bool Ok = true;
+  };
+
+  CallSiteCollector Collector(*Function, Index);
+  Collector.TraverseDecl(Context.getTranslationUnitDecl());
+  if (!Collector.Ok || Collector.Arguments.empty())
+    return std::nullopt;
+  int64_t Lo = Collector.Arguments.front();
+  int64_t Hi = Collector.Arguments.front();
+  for (int64_t Value : Collector.Arguments) {
+    Lo = std::min(Lo, Value);
+    Hi = std::max(Hi, Value);
+  }
+  return SignedWindow{Lo, Hi};
+}
+
 /// One operand's window, read by trying an integer LITERAL first (its
 /// own singleton [V, V] — the shape E1.operator.cpp's own
 /// signed_overflow_at_max row states, `x + 1`: a bare literal RHS was
@@ -78,8 +164,28 @@ std::optional<SignedWindow> operandWindow(clang::ASTContext &Context,
           integerLiteralValue(Operand->IgnoreParenImpCasts()))
     return SignedWindow{*Literal, *Literal};
 
-  if (const clang::ParmVarDecl *Param = signedParam(Operand))
-    return guardedParamWindowAtUse(*Param, Body, Operand->getExprLoc());
+  if (const clang::ParmVarDecl *Param = signedParam(Operand)) {
+    std::optional<SignedWindow> Guarded =
+        guardedParamWindowAtUse(*Param, Body, Operand->getExprLoc());
+    // A guard already narrowed Param below its own full declared-type
+    // range: that fact wins outright — a caller-side join could only
+    // widen it back toward the join's own hull, never sharpen past a
+    // guard proven right here in the callee's own body.
+    std::optional<SignedWindow> Declared =
+        signedIntegerWindow(Context, Param->getType());
+    if (Guarded && Declared &&
+        (Guarded->Lo != Declared->Lo || Guarded->Hi != Declared->Hi))
+      return Guarded;
+    // Unguarded (or undeclared): try the caller-side join before
+    // falling back to Param's own full declared-type range — a
+    // module-private function's standalone walk is sound to narrow by
+    // every call site this TU can see (callerJoinedParamWindow's own
+    // doc comment), and strictly more informative whenever it answers.
+    if (std::optional<SignedWindow> CallerJoined =
+            callerJoinedParamWindow(*Param))
+      return CallerJoined;
+    return Guarded;
+  }
 
   const auto *Ref = clang::dyn_cast<clang::DeclRefExpr>(
       Operand->IgnoreParenImpCasts());

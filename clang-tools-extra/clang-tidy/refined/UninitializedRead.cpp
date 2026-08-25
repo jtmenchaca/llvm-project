@@ -1,11 +1,3 @@
-//===----------------------------------------------------------------------===//
-//
-// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
-// See https://llvm.org/LICENSE.txt for license information.
-// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//
-//===----------------------------------------------------------------------===//
-
 #include "UninitializedRead.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
@@ -341,7 +333,22 @@ bool isArrayRangeEndpoint(const clang::Expr *Arg, const clang::VarDecl &Var) {
 /// shape does not count as a read the way an ordinary call argument
 /// naming Var otherwise would.
 bool isToCharsFillOf(const clang::Stmt *S, const clang::VarDecl &Var) {
-  const auto *Expr = clang::dyn_cast<clang::Expr>(S);
+  // The call may stand as its own expression statement (`to_chars(buf,
+  // buf + sizeof(buf), x);`) or initialize a local holding the
+  // to_chars_result (`auto written = to_chars(buf, ...);`). Both fill
+  // Var's array the same way; the second keeps the returned `ptr`, which
+  // is the one-past-the-end pointer [charconv.to.chars] names, so a
+  // round-trip through from_chars can bound the written text. Peel a
+  // single-variable DeclStmt to its initializer before matching.
+  const clang::Expr *Expr = clang::dyn_cast<clang::Expr>(S);
+  if (const auto *DS = clang::dyn_cast<clang::DeclStmt>(S)) {
+    if (!DS->isSingleDecl())
+      return false;
+    const auto *Init = clang::dyn_cast<clang::VarDecl>(DS->getSingleDecl());
+    if (!Init || !Init->hasInit())
+      return false;
+    Expr = Init->getInit();
+  }
   if (!Expr)
     return false;
   const auto *Call =

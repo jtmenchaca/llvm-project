@@ -1,10 +1,3 @@
-//===----------------------------------------------------------------------===//
-//
-// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
-// See https://llvm.org/LICENSE.txt for license information.
-// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//
-//===----------------------------------------------------------------------===//
 //
 // The int-to-bool sort-crossing unit: b-guards.cpp's
 // narrowed_but_wrong_target_sort row. A `bool`-typed local declared with

@@ -1,10 +1,3 @@
-//===----------------------------------------------------------------------===//
-//
-// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
-// See https://llvm.org/LICENSE.txt for license information.
-// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//
-//===----------------------------------------------------------------------===//
 //
 // The narrowing-congruence unit: arith.8's row, the derivation
 // IntegralConversion.cpp's own doc comment names as not-yet-built —
@@ -71,9 +64,43 @@
 #define LLVM_CLANG_TOOLS_EXTRA_REFINED_INTEGRALCONGRUENCE_H
 
 #include "WindowNarrowing.h"
+#include "clang/AST/Type.h"
 #include <cstdint>
 
+namespace clang {
+class ASTContext;
+} // namespace clang
+
 namespace clang::tidy::refined {
+
+/// The window a source window produces at an integer-to-integer
+/// conversion whose destination type is Dest — [conv.integral]'s one
+/// rule, read at a written cast rather than at a bare width:
+/// "Otherwise, the result is the unique value of the destination type
+/// that is congruent to the source integer modulo 2^N, where N is the
+/// width of the destination type" (specifications/cpp/source/
+/// expressions.tex lines 1013-1018, [conv.integral] p3). The SAME
+/// sentence governs both signedness of destination — [basic.fundamental]
+/// mandates two's-complement representation (basic.tex line 5485), so
+/// there is no separate implementation-defined signed-narrowing case to
+/// read; only the way the residue is read back into the destination's
+/// own sort differs, which is exactly the split
+/// narrowingCongruenceWindow / unsignedCongruenceWindow already make.
+///
+/// A source window already wholly inside the destination's own range
+/// crosses UNCHANGED, scatter and all: the congruence is the identity
+/// there, since each source value already IS the unique value of the
+/// destination type congruent to itself modulo 2^N. Otherwise the
+/// reduction runs, and a fully-known source scatter is reduced VALUE BY
+/// VALUE (each member's own congruent value, sorted and deduplicated) so
+/// a determinable construction keeps owing its exact set — `static_cast
+/// <uint8_t>(300)` is exactly {44}, never a hull. Declines only when
+/// Dest is not a fixed-width integer type this int64 representation
+/// holds (bool, over-wide types), never for a value that merely fails to
+/// fit.
+std::optional<SignedWindow> integralConversionWindow(clang::ASTContext &Context,
+                                                     const SignedWindow &Source,
+                                                     clang::QualType Dest);
 
 /// The destination window a source window [Source.Lo, Source.Hi]
 /// produces when narrowed (via [conv.integral]'s congruence-modulo-2^N

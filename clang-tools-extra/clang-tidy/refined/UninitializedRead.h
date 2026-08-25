@@ -1,10 +1,3 @@
-//===----------------------------------------------------------------------===//
-//
-// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
-// See https://llvm.org/LICENSE.txt for license information.
-// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//
-//===----------------------------------------------------------------------===//
 //
 // The uninitialized-read unit: a local declared without an initializer,
 // read before any assignment reaches that read on the path. Two spec
@@ -52,7 +45,10 @@
 // std::to_chars as its own [first, last) output range is read as
 // WRITTEN, never read, per [charconv.to.chars]'s own "successively
 // filling the range" contract — the one named exception to the
-// array construct's otherwise-declined status.
+// array construct's otherwise-declined status. The call counts as
+// that write whether it stands as its own expression statement or
+// initializes a local holding the to_chars_result, whose `ptr`
+// member bounds the written text for a from_chars round trip.
 //
 // Three admissions discharge a read that would otherwise fire or
 // decline:

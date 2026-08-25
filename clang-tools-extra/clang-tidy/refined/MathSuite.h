@@ -1,10 +1,3 @@
-//===----------------------------------------------------------------------===//
-//
-// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
-// See https://llvm.org/LICENSE.txt for license information.
-// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//
-//===----------------------------------------------------------------------===//
 //
 // The <cmath> suite: math.1 (sqrt/cbrt/exp/log/trig/hypot answer
 // exactly where the spec pins exactly, a certified bracket where it
@@ -87,20 +80,23 @@ class KernelSeam;
 ///    sqrt) and recorded as a determined FloatWindow via
 ///    recordRefinedFloatWindow, emitting no diagnostic — the same
 ///    no-diagnostic-on-success shape every other landed unit takes.
-///    std::sqrt over a provably-negative window reports the math.2
-///    domain outcome: "determined: sqrt-domain-error (negative
-///    argument; C's domain-error convention returns NaN, see this
-///    unit's own comment on math_errhandling)" — a DETERMINED report,
-///    not an undetermined one, since the outcome is fully decided.
+///    std::sqrt over a provably-negative window emits NO diagnostic
+///    here: the outcome is fully decided ({NaN}, C's domain-error
+///    convention), and a determination is not an error — mathCallImage
+///    carries it to the judgment layer with NaNOnly set, so the sink
+///    that consumes the value refuses it at the sink's own line. An
+///    earlier "determined: sqrt-domain-error" report at the CALL line
+///    landed where no marker designates and counted as a false
+///    positive; the only reportable event is a refusal.
 ///    exp/log/log2/log10/sin/cos/tan/cbrt ask the kernel seam's
 ///    kernel_transfer for the certified bracket; a live seam that
 ///    answers records the returned window, an unanswered/dead seam
 ///    reports "undetermined: the kernel seam did not answer (the
 ///    approximated-function bracket could not be asked)". log/log2/
-///    log10 over a window straddling or at 0 report the math.2 domain
-///    outcome instead of asking the seam: "determined: log-domain-
-///    error (zero or negative argument; math_errhandling's pole/
-///    domain-error convention)". An unguarded sin/cos operand still
+///    log10 over a window entirely at or below 0 emit no diagnostic
+///    for the same reason sqrt does not: the pole/domain outcome is
+///    decided, and the judgment layer reads it rather than this loop
+///    printing it. An unguarded sin/cos operand still
 ///    reports the same "undetermined: math-operand-window-not-derived"
 ///    every other name here reports for a non-finite-window operand —
 ///    even though the whole-domain [-1, 1] union {NaN} fact IS
@@ -185,6 +181,45 @@ noSeamMathCallWindow(clang::ASTContext &Context, const clang::CompoundStmt &Body
 struct FloatImage {
   FloatWindow Window;
   bool AdmitsNaN;
+  /// True when the call's result is EXCLUSIVELY NaN — no finite value
+  /// is reachable at all (std::sqrt of a provably-negative operand,
+  /// std::sin/std::cos of a provably-infinite or NaN operand — [c.math]
+  /// pins each to NaN outright, no real branch survives). Window still
+  /// carries SOME finite pair (never read by a consumer when this is
+  /// true) purely to satisfy FloatImage's own always-a-window shape;
+  /// the containment message states '{NaN}' instead of a numeric
+  /// interval whenever this is set, distinguishing a fully-decided
+  /// NaN-only result (A2.xfer.sqrt's own sqrt_negative_outside,
+  /// A2.xfer.trig's own sin_infinity_outside) from a MAYBE-NaN,
+  /// maybe-finite-window result (AdmitsNaN alone, sin/cos over an
+  /// operand whose own finiteness is not itself known) — the finite
+  /// window's own text is still the honest thing to state for the
+  /// latter, since the finite half is a real, reachable part of the
+  /// result set, unlike the former where it never is. Defaults false
+  /// for every producer that has not read a domain split.
+  bool NaNOnly = false;
+  /// The EXACT member list, when the producer proved one — a rounding
+  /// call over a small integer-spanning window (std::floor over
+  /// [2.5, 3.5] is exactly {2, 3}), copysign's two-signs answer
+  /// ({-1, 1}), a pinned special value. Window stays the members'
+  /// hull, the same shape SignedWindow::Exact keeps beside Lo/Hi
+  /// (WindowNarrowing.h); the containment message spells the member
+  /// list when this is present. std::nullopt for the ordinary
+  /// interval-only image.
+  std::optional<std::vector<double>> Exact;
+  /// The set's own SYMBOLIC name, when the operation states one the
+  /// numeric endpoints do not: `[1, e]` for std::exp over [0, 1],
+  /// `[0, pi]` for std::acos, `a k-ulp window around 2` for
+  /// std::log10(100). An APPROXIMATED transfer (one [c.math] does not
+  /// pin exactly — every kernel-asked name in this unit) carries the
+  /// true enclosing interval in Window AND the k-ulp phrasing here,
+  /// because a bare numeric interval read off the certified bracket's
+  /// own endpoints would state more precision than the operation
+  /// carries. An EXACTLY pinned corner (cos(0), copysign, the four
+  /// roundings) leaves this empty and lets Window/Exact speak. The
+  /// consumer (DeclaredJudgment/Numeric/Float.cpp) prints this string
+  /// verbatim as the flowing set's own name whenever it is present.
+  std::optional<std::string> Spelling;
 };
 
 /// std::sin/std::cos's result set over ANY double operand — finite,
@@ -205,16 +240,94 @@ struct FloatImage {
 /// and cos's own mathematical definition. So the answer is always
 /// FloatWindow{-1.0, 1.0} with AdmitsNaN true, independent of the
 /// operand's own window — a fully determined fact, computed locally,
-/// with no consumer wired to it yet: nothing in this unit prints or
-/// records it (see checkMathSuite's own comment on why an unguarded
-/// sin/cos operand still falls through to the plain undetermined
-/// decline); a future caller composing a containment judgment over a
-/// NaN-admitting declared set is the intended consumer. Declines
-/// (std::nullopt) for every recognized name other than sin/cos, and
-/// for a sin/cos call with an argument count other than one — the same
+/// consumed by DeclaredJudgment.cpp's own float containment ladder
+/// (flowingFloatImage). A compile-time-constant argument that is
+/// itself infinite or NaN narrows the answer further, to EXACTLY
+/// {NaN} (FloatImage.NaNOnly set) — A2.xfer.trig's own
+/// sin_infinity_outside: `std::sin(INFINITY)` has no finite branch at
+/// all, unlike the ordinary [-1, 1] union {NaN} case.
+///
+/// std::sqrt(x) over a FINITE operand window (Body non-null,
+/// floatOperandWindow-derivable): the [c.math] domain split —
+/// nonnegative reads the EXACT sqrt image with AdmitsNaN false (IEC
+/// 60559's own correct-rounding requirement, the same exact-corner
+/// read noSeamMathCallWindow's own sqrt arm takes); fully negative
+/// reads EXACTLY {NaN} (NaNOnly set, math_errhandling's domain-error
+/// convention — A2.xfer.sqrt's own sqrt_negative_outside); straddling
+/// zero reads [0, sqrt(Hi)] with AdmitsNaN true (sqrt is monotone over
+/// its own nonnegative half). An undeterminable operand window
+/// declines (std::nullopt) rather than serve sin/cos's own
+/// whole-domain fact for a function whose domain is NOT the whole
+/// reals — std::sqrt over an unbounded operand states nothing this
+/// reader answers.
+///
+/// EVERY OTHER recognized <cmath> name answers through this same
+/// reader, in three tiers:
+///
+///  - The SPEC-PINNED corners, answered EXACTLY with no kernel ask at
+///    all, because [c.math] fixes the value outright rather than
+///    allowing an approximation: cos(0) == 1, tan(0) == +0,
+///    acos(1) == +0, asin(0) == +0, cosh(0) == 1, and sin/cos of a
+///    compile-time-constant infinity or NaN ({NaN}, NaNOnly). Each
+///    reads its own argument as a compile-time constant and answers a
+///    point window; no bracket is asked for a value the standard
+///    already states.
+///  - copysign(m, s), whose answer is the SIGN BIT of s applied to
+///    |m| — exact, local, and the one shape a window reader cannot
+///    state, since +0 and −0 share a window but not a sign bit
+///    (copysign(1, −0.0) is exactly {−1}, not {1}). A
+///    compile-time-constant s answers the single signed value; a
+///    non-constant s answers the exact two-member set {−|m|, |m|}
+///    through FloatImage::Exact.
+///  - The four roundings (floor/ceil/round/trunc) over a finite
+///    operand window, answered EXACTLY and locally: each is monotone
+///    and integer-valued, so the image of [Lo, Hi] is the integer run
+///    from f(Lo) to f(Hi) — an EXACT MEMBER LIST (FloatImage::Exact)
+///    whenever that run is short, which is what lets the sink spell
+///    std::floor over [2.5, 3.5] as the {2, 3} it is rather than the
+///    looser interval [2, 3]. std::round is C++'s own
+///    round-half-AWAY-from-zero (not the kernel's js.round, which
+///    ties toward +infinity — the two disagree at every negative
+///    halfway case), so it is computed here rather than asked.
+///  - The APPROXIMATED family, which asks the kernel seam's
+///    kernel_transfer for the certified bracket it already proves:
+///    exp, log, log2, log10, sin, cos, tan, asin, acos, atan, sinh,
+///    cosh, tanh, cbrt (unary), and atan2, hypot (binary). The op
+///    strings are the kernel's own wire vocabulary
+///    (boundary/javascript.lean's transferOfOp1/transferOfOp2 table);
+///    the "js." prefix names that table, not a JavaScript-specific
+///    claim, since the certified bracket theory behind each is the
+///    binary64 sort's own. Every one of these carries a Spelling
+///    naming the window as k-ulp-approximated, since [c.math] defers
+///    to the C standard for their accuracy and pins none of them.
+///    A dead or unanswering seam declines (std::nullopt) rather than
+///    serving a window nothing certified.
+///
+/// The log family's own domain edge is read before any ask: an
+/// operand window entirely at or below 0 answers EXACTLY {NaN}
+/// (NaNOnly), math_errhandling's domain-error convention, the same
+/// split std::sqrt's negative half already takes.
+///
+/// Declines (std::nullopt) for a name this unit does not recognize,
+/// for an argument count the name does not take, and for an operand
+/// whose own finite window floatOperandWindow cannot read (except
+/// sin/cos, whose whole-domain answer needs none) — the same
 /// recognition/arity floor every other reader in this unit draws.
 std::optional<FloatImage>
-mathCallImage(const clang::CallExpr *Call);
+mathCallImage(clang::ASTContext &Context, KernelSeam *Seam,
+              const clang::CompoundStmt *Body, const clang::CallExpr *Call,
+              const std::vector<const clang::Expr *> &EnclosingConditions);
+
+/// The k-ulp phrasing an APPROXIMATED float window's own answer takes
+/// — "a k-ulp window around 2" when the window's two ends are the same
+/// number at reader precision, "a k-ulp window around [1, 4]" when they
+/// genuinely differ. Exposed for Powers.cpp, whose repeated
+/// outward-rounded multiplication produces a window with the same
+/// property the certified brackets have: the true result lies inside
+/// it, but the endpoints themselves are not the result, so spelling
+/// their full binary64 expansion (1.0000000000000002, …) would state a
+/// precision the derivation does not carry.
+std::string approximatedWindowSpelling(const FloatWindow &Window);
 
 } // namespace clang::tidy::refined
 

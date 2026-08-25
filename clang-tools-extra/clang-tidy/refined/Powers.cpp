@@ -1,11 +1,3 @@
-//===----------------------------------------------------------------------===//
-//
-// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
-// See https://llvm.org/LICENSE.txt for license information.
-// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//
-//===----------------------------------------------------------------------===//
-
 #include "Powers.h"
 #include "DeclNames.h"
 #include "FloatPremise.h"
@@ -74,6 +66,59 @@ std::optional<int> exactNonnegativeIntegerExponent(clang::ASTContext &Context,
   return static_cast<int>(Truncated);
 }
 
+/// True when E, read as a compile-time-constant floating-point value,
+/// is exactly the target value — used for both pinned-value reads
+/// powCallImage takes (the exponent == 0.0, the base == 1.0). Integer-
+/// typed E also qualifies (EvaluateAsInt) so an exponent spelled as a
+/// plain `int` literal/constant still matches the ±0 pin the same way
+/// exactNonnegativeIntegerExponent's own integer arm already reads one.
+bool isExactConstantValue(clang::ASTContext &Context, const clang::Expr *E,
+                          double Target) {
+  E = E->IgnoreParenImpCasts();
+  if (E->isValueDependent())
+    return false;
+  if (E->getType()->isIntegerType()) {
+    clang::Expr::EvalResult Result;
+    if (!E->EvaluateAsInt(Result, Context))
+      return false;
+    return static_cast<double>(Result.Val.getInt().getExtValue()) == Target;
+  }
+  llvm::APFloat FloatResult(0.0);
+  if (!E->EvaluateAsFloat(FloatResult, Context))
+    return false;
+  return FloatResult.convertToDouble() == Target;
+}
+
+/// E's own compile-time-constant value as a plain double, finite or
+/// not — [expr.const]'s EvaluateAsFloat read directly, so a NaN or
+/// infinite constant reaches the caller instead of being discarded
+/// the way a finite-only literal reader would discard it. An
+/// integer-typed E reads through EvaluateAsInt for the same reason
+/// isExactConstantValue does: an exponent spelled as a plain int
+/// literal is still a constant value.
+std::optional<double> constantDoubleValue(clang::ASTContext &Context,
+                                          const clang::Expr *E) {
+  E = E->IgnoreParenImpCasts();
+  if (E->isValueDependent())
+    return std::nullopt;
+  if (E->getType()->isIntegerType()) {
+    clang::Expr::EvalResult Result;
+    if (!E->EvaluateAsInt(Result, Context))
+      return std::nullopt;
+    return static_cast<double>(Result.Val.getInt().getExtValue());
+  }
+  llvm::APFloat FloatResult(0.0);
+  if (!E->EvaluateAsFloat(FloatResult, Context))
+    return std::nullopt;
+  llvm::APFloat Wide(FloatResult);
+  bool LostInfo = false;
+  if (Wide.convert(llvm::APFloat::IEEEdouble(),
+                   llvm::APFloat::rmNearestTiesToEven,
+                   &LostInfo) == llvm::APFloat::opInvalidOp)
+    return std::nullopt;
+  return Wide.convertToDouble();
+}
+
 struct PowSite {
   const clang::CallExpr *Call;
   const clang::CompoundStmt *Body;
@@ -112,6 +157,21 @@ private:
   std::vector<const clang::Expr *> ActiveConditions;
 };
 
+/// The repeated-outward-rounded-multiplication window for BaseWindow
+/// raised to Exponent — Exponent==0 is the exact point window [1.0,
+/// 1.0], the identity, needing no multiplication at all. Shared by
+/// checkPowers (the coverage-recording diagnostic path) and
+/// powCallImage (the direct-query path DeclaredJudgment.cpp's float
+/// containment ladder calls) so both derive the identical answer from
+/// one definition rather than two copies that could drift.
+FloatWindow repeatedMultiplicationWindow(const FloatWindow &BaseWindow,
+                                         int Exponent) {
+  FloatWindow Derived = Exponent == 0 ? FloatWindow{1.0, 1.0} : BaseWindow;
+  for (int I = 1; I < Exponent; ++I)
+    Derived = derivedMultiplicationWindow(Derived, BaseWindow);
+  return Derived;
+}
+
 } // namespace
 
 void checkPowers(
@@ -132,6 +192,24 @@ void checkPowers(
     const clang::Expr *BaseArg = Found.Call->getArg(0);
     const clang::Expr *ExponentArg = Found.Call->getArg(1);
 
+    // ONE derivation serves this loop and the judgment layer alike:
+    // powCallImage answers the spec-pinned corners (pow(x, ±0) == 1,
+    // pow(1, y) == 1), the negative-base/non-integer-exponent domain
+    // error ({NaN}), and the repeated-multiplication window. This loop
+    // records the determined window for coverage and names the
+    // blocking construct when nothing answers — it never re-derives
+    // what the image reader derives, and never prints a determination,
+    // which is not an error.
+    if (std::optional<FloatImage> Image = powCallImage(
+            Context, Body, Found.Call, Found.EnclosingConditions)) {
+      // A NaN-admitting image carries no plain window to record — the
+      // containment judge at the value's own sink is what reads it.
+      if (!Image->AdmitsNaN)
+        recordRefinedFloatWindow(Found.Call->getSourceRange(), Image->Window,
+                                 Found.Call->getType().getAsString());
+      continue;
+    }
+
     std::optional<int> Exponent =
         exactNonnegativeIntegerExponent(Context, ExponentArg);
     if (!Exponent) {
@@ -144,29 +222,79 @@ void checkPowers(
       continue;
     }
 
-    std::optional<FloatWindow> BaseWindow =
-        Body ? floatOperandWindow(Context, *Body, BaseArg,
-                                  Found.EnclosingConditions)
-             : std::nullopt;
-    if (!BaseWindow) {
-      Report(Loc, "undetermined: float-call-transfer-not-derived (the "
-                  "base operand's own window is not derivable — an "
-                  "unguarded or one-sided-guarded bare parameter, a "
-                  "call result, or another shape floatOperandWindow "
-                  "does not read)");
-      continue;
-    }
-
-    // x^0 == 1 exactly, the identity — no multiplication needed.
-    FloatWindow Derived = *Exponent == 0
-                              ? FloatWindow{1.0, 1.0}
-                              : *BaseWindow;
-    for (int I = 1; I < *Exponent; ++I)
-      Derived = derivedMultiplicationWindow(Derived, *BaseWindow);
-
-    recordRefinedFloatWindow(Found.Call->getSourceRange(), Derived,
-                             Found.Call->getType().getAsString());
+    // Reaching here with a readable exponent means the BASE's own
+    // window is what powCallImage could not derive — name that
+    // construct rather than the exponent.
+    (void)BaseArg;
+    Report(Loc, "undetermined: float-call-transfer-not-derived (the "
+                "base operand's own window is not derivable — an "
+                "unguarded or one-sided-guarded bare parameter, a "
+                "call result, or another shape floatOperandWindow "
+                "does not read)");
   }
+}
+
+std::optional<FloatImage>
+powCallImage(clang::ASTContext &Context, const clang::CompoundStmt *Body,
+             const clang::CallExpr *Call,
+             const std::vector<const clang::Expr *> &EnclosingConditions) {
+  const clang::FunctionDecl *Callee = Call->getDirectCallee();
+  if (!namesPowFunction(Callee) || Call->getNumArgs() != 2)
+    return std::nullopt;
+
+  const clang::Expr *BaseArg = Call->getArg(0);
+  const clang::Expr *ExponentArg = Call->getArg(1);
+
+  // The two spec-pinned exact values, tried first: pow(x, +-0) == 1
+  // for ANY x (C n3220 7.12.7.4p6: "pow(x, +-0) returns 1 for any x,
+  // even a NaN" — [c.math]'s own numerics.tex synopsis defers pow's
+  // behavior to this same C library clause), read with NO base-window
+  // derivation at all — the base's own value never enters the answer.
+  if (isExactConstantValue(Context, ExponentArg, 0.0))
+    return FloatImage{FloatWindow{1.0, 1.0}, /*AdmitsNaN=*/false};
+  // pow(+1, y) == 1 for ANY y, even a NaN (the same clause) — read
+  // with NO exponent-window derivation at all.
+  if (isExactConstantValue(Context, BaseArg, 1.0))
+    return FloatImage{FloatWindow{1.0, 1.0}, /*AdmitsNaN=*/false};
+
+  // A finite NEGATIVE base with a finite NON-INTEGER exponent is a
+  // domain error yielding NaN, with no real branch reachable at all
+  // (C n3220 7.12.7.4p2: "a domain error occurs if x is finite and
+  // negative and y is finite and not an integer value" — the same
+  // clause [c.math]'s own synopsis defers pow's behavior to). Both
+  // operands read as compile-time constants here, so the outcome is
+  // fully decided: EXACTLY {NaN}, the same NaNOnly shape
+  // std::sqrt's own negative half takes.
+  if (std::optional<double> Base = constantDoubleValue(Context, BaseArg)) {
+    if (std::optional<double> Power =
+            constantDoubleValue(Context, ExponentArg)) {
+      if (std::isfinite(*Base) && *Base < 0.0 && std::isfinite(*Power) &&
+          std::trunc(*Power) != *Power) {
+        FloatImage Image{FloatWindow{0.0, 0.0}, /*AdmitsNaN=*/true};
+        Image.NaNOnly = true;
+        return Image;
+      }
+    }
+  }
+
+  std::optional<int> Exponent =
+      exactNonnegativeIntegerExponent(Context, ExponentArg);
+  if (!Exponent)
+    return std::nullopt;
+  std::optional<FloatWindow> BaseWindow =
+      Body ? floatOperandWindow(Context, *Body, BaseArg, EnclosingConditions)
+           : std::nullopt;
+  if (!BaseWindow)
+    return std::nullopt;
+  // The repeated multiplication rounds OUTWARD at every step, so the
+  // window encloses the true result without its endpoints being the
+  // result — the same property the certified brackets have, and the
+  // reason the answer is spelled k-ulp-approximated rather than with
+  // the endpoints' full binary64 expansion.
+  FloatWindow Derived = repeatedMultiplicationWindow(*BaseWindow, *Exponent);
+  FloatImage Image{Derived, /*AdmitsNaN=*/false};
+  Image.Spelling = approximatedWindowSpelling(Derived);
+  return Image;
 }
 
 } // namespace clang::tidy::refined

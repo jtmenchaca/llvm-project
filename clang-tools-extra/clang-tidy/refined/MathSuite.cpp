@@ -1,11 +1,3 @@
-//===----------------------------------------------------------------------===//
-//
-// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
-// See https://llvm.org/LICENSE.txt for license information.
-// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//
-//===----------------------------------------------------------------------===//
-
 #include "MathSuite.h"
 #include "DeclNames.h"
 #include "FloatPremise.h"
@@ -23,6 +15,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <optional>
 #include <string>
@@ -290,14 +283,24 @@ struct MathCallSite {
 /// serves every shape.
 bool isRecognizedMathName(llvm::StringRef Name) {
   static const llvm::StringRef Names[] = {
-      "sqrt", "cbrt", "exp", "log", "log2", "log10", "sin",
-      "cos",  "tan",  "hypot", "min", "max", "abs", "floor",
-      "ceil", "round", "trunc",
+      "sqrt",  "cbrt", "exp",  "log",  "log2",  "log10",   "sin",
+      "cos",   "tan",  "asin", "acos", "atan",  "atan2",   "sinh",
+      "cosh",  "tanh", "hypot", "min", "max",   "abs",     "fabs",
+      "fmin",  "fmax", "floor", "ceil", "round", "trunc",  "copysign",
   };
   for (llvm::StringRef N : Names)
     if (Name == N)
       return true;
   return false;
+}
+
+/// The two-argument names in the table above — everything else this
+/// unit recognizes is unary. atan2 and hypot ask the kernel's own
+/// binary transfer table; fmin/fmax/min/max fold locally.
+bool isBinaryMathName(llvm::StringRef Name) {
+  return Name == "hypot" || Name == "atan2" || Name == "min" ||
+         Name == "max" || Name == "fmin" || Name == "fmax" ||
+         Name == "copysign";
 }
 
 /// Collects every recognized <cmath> call inside a function body,
@@ -386,11 +389,11 @@ double applyRounding(llvm::StringRef Name, double X) {
 /// roundings apply their own monotone function to both endpoints.
 FloatWindow localArithmeticWindow(llvm::StringRef Name, const FloatWindow &A,
                                    const FloatWindow *B) {
-  if (Name == "min" && B)
+  if ((Name == "min" || Name == "fmin") && B)
     return FloatWindow{std::min(A.Lo, B->Lo), std::min(A.Hi, B->Hi)};
-  if (Name == "max" && B)
+  if ((Name == "max" || Name == "fmax") && B)
     return FloatWindow{std::max(A.Lo, B->Lo), std::max(A.Hi, B->Hi)};
-  if (Name == "abs") {
+  if (Name == "abs" || Name == "fabs") {
     if (A.Lo >= 0.0)
       return A;
     if (A.Hi <= 0.0)
@@ -424,7 +427,43 @@ std::optional<std::string> approximatedTransferOp(llvm::StringRef Name) {
     return "js.cos";
   if (Name == "tan")
     return "js.tan";
+  if (Name == "asin")
+    return "js.asin";
+  if (Name == "acos")
+    return "js.acos";
+  if (Name == "atan")
+    return "js.atan";
+  if (Name == "sinh")
+    return "js.sinh";
+  if (Name == "cosh")
+    return "js.cosh";
+  if (Name == "tanh")
+    return "js.tanh";
   return std::nullopt;
+}
+
+/// The kernel_transfer op name for an approximated TWO-argument
+/// <cmath> function — transferOfOp2's own rows
+/// (boundary/javascript.lean:185, :188).
+std::optional<std::string> approximatedBinaryTransferOp(llvm::StringRef Name) {
+  if (Name == "hypot")
+    return "js.hypot";
+  if (Name == "atan2")
+    return "js.atan2";
+  return std::nullopt;
+}
+
+/// The local, exactly-folded two-argument names: min/max and their
+/// <cmath> fmin/fmax spellings. copysign is exact too but reads a SIGN
+/// BIT rather than a window, so it takes its own arm.
+bool isLocalMinMaxName(llvm::StringRef Name) {
+  return Name == "min" || Name == "max" || Name == "fmin" || Name == "fmax";
+}
+
+/// The local, exactly-folded one-argument names: abs and its <cmath>
+/// fabs spelling.
+bool isLocalAbsName(llvm::StringRef Name) {
+  return Name == "abs" || Name == "fabs";
 }
 
 /// True for the three functions whose pole/domain edge sits at 0 (log,
@@ -456,9 +495,9 @@ noSeamMathCallWindow(clang::ASTContext &Context, const clang::CompoundStmt &Body
 
   // math.3: min/max/abs/rounding — local, exact, no kernel ask, the
   // same family checkMathSuite's own loop answers without a Seam.
-  if (Name == "min" || Name == "max" || Name == "abs" ||
+  if (isLocalMinMaxName(Name) || isLocalAbsName(Name) ||
       isRoundingName(Name)) {
-    if (Name == "min" || Name == "max") {
+    if (isLocalMinMaxName(Name)) {
       if (Args.size() != 2)
         return std::nullopt;
       std::optional<FloatWindow> A =
@@ -501,21 +540,377 @@ noSeamMathCallWindow(clang::ASTContext &Context, const clang::CompoundStmt &Body
   return std::nullopt;
 }
 
-std::optional<FloatImage> mathCallImage(const clang::CallExpr *Call) {
+namespace {
+
+/// Arg's own compile-time constant VALUE, finite OR not — [expr.const]'s
+/// EvaluateAsFloat read directly, unlike floatLiteralValue
+/// (FloatPremise.cpp) which deliberately excludes a non-finite result
+/// (that reader's own claim is a FINITE FloatWindow endpoint, so an
+/// infinite/NaN literal is correctly outside its scope). This reader's
+/// own consumer (sqrt/sin/cos's own domain-split arms below) needs
+/// exactly the finiteness fact floatLiteralValue throws away —
+/// `std::sin(INFINITY)`'s own argument IS a compile-time constant, just
+/// not a finite one, and INFINITY's own macro expansion is not always a
+/// bare FloatingLiteral node (implementation-defined; may be a builtin
+/// call or a folded constant expression), so EvaluateAsFloat is asked
+/// directly rather than re-deriving another AST-shape peel.
+std::optional<llvm::APFloat> constantFloatValue(clang::ASTContext &Context,
+                                                 const clang::Expr *Arg) {
+  if (Arg->isValueDependent())
+    return std::nullopt;
+  llvm::APFloat Result(0.0);
+  if (!Arg->EvaluateAsFloat(Result, Context))
+    return std::nullopt;
+  return Result;
+}
+
+/// Arg's own compile-time-constant value as a plain double, when it
+/// has one — constantFloatValue narrowed to the finite-or-not double
+/// every pinned corner below compares against.
+std::optional<double> constantDouble(clang::ASTContext &Context,
+                                     const clang::Expr *Arg) {
+  std::optional<llvm::APFloat> Value = constantFloatValue(Context, Arg);
+  if (!Value)
+    return std::nullopt;
+  llvm::APFloat Wide(*Value);
+  bool LostInfo = false;
+  if (Wide.convert(llvm::APFloat::IEEEdouble(),
+                   llvm::APFloat::rmNearestTiesToEven,
+                   &LostInfo) == llvm::APFloat::opInvalidOp)
+    return std::nullopt;
+  return Wide.convertToDouble();
+}
+
+/// True when E provably names a NaN — the three shapes a fixture or
+/// ordinary source spells one as. A compile-time-constant NaN reads
+/// straight off the constant evaluator; `std::nan("")`/`nanf`/`nanl`
+/// is [c.math]'s own NaN-producing call, whose result is a quiet NaN
+/// by that clause regardless of the tag string it is handed; and a
+/// local initialized by either of those carries it forward (the
+/// A2.xfer.minmax spelling, `double nan = std::nan(""); ...
+/// std::fmax(0.5, nan)`). Anything else answers false — this is a
+/// PROOF that a value is NaN, never a guess that it might be.
+bool namesNaN(clang::ASTContext &Context, const clang::Expr *E) {
+  E = E->IgnoreParenImpCasts();
+  if (!E->isValueDependent()) {
+    llvm::APFloat Constant(0.0);
+    if (E->EvaluateAsFloat(Constant, Context) && Constant.isNaN())
+      return true;
+  }
+  if (const auto *Call = clang::dyn_cast<clang::CallExpr>(E)) {
+    if (const clang::FunctionDecl *Callee = stdFreeFunctionCallee(Call)) {
+      llvm::StringRef Name = simpleName(Callee);
+      if (Name == "nan" || Name == "nanf" || Name == "nanl")
+        return true;
+    }
+  }
+  if (const auto *Ref = clang::dyn_cast<clang::DeclRefExpr>(E)) {
+    if (const auto *Var = clang::dyn_cast<clang::VarDecl>(Ref->getDecl())) {
+      if (Var->isLocalVarDecl() && !clang::isa<clang::ParmVarDecl>(Var) &&
+          Var->hasInit())
+        return namesNaN(Context, Var->getInit());
+    }
+  }
+  return false;
+}
+
+/// The value [c.math] pins EXACTLY for Name at the constant argument
+/// X, when it pins one — the corners where the standard states a
+/// result outright rather than deferring to an approximation:
+/// cos(±0) == 1, tan(±0) == ±0, asin(±0) == ±0, acos(1) == +0,
+/// sin(±0) == ±0, sinh(±0) == ±0, tanh(±0) == ±0, cosh(±0) == 1,
+/// exp(±0) == 1, log(1) == +0, log2(1) == +0, log10(1) == +0,
+/// cbrt(±0) == ±0, atan(±0) == ±0. Each is a value no bracket needs
+/// to enclose, so it is answered here instead of asked. std::nullopt
+/// when Name/X is not one of these corners.
+std::optional<double> pinnedExactCorner(llvm::StringRef Name, double X) {
+  if (X == 0.0) {
+    if (Name == "cos" || Name == "cosh" || Name == "exp")
+      return 1.0;
+    if (Name == "sin" || Name == "tan" || Name == "asin" || Name == "atan" ||
+        Name == "sinh" || Name == "tanh" || Name == "cbrt")
+      return 0.0;
+  }
+  if (X == 1.0) {
+    if (Name == "acos")
+      return 0.0;
+    if (Name == "log" || Name == "log2" || Name == "log10")
+      return 0.0;
+  }
+  return std::nullopt;
+}
+
+/// The set of integers f maps [Lo, Hi] onto, for a monotone
+/// integer-valued rounding f — the exact member list the four
+/// roundings produce, since f(Lo) and f(Hi) are integers and every
+/// integer between them is attained. Declines when the run is longer
+/// than this many members, in which case the caller keeps the plain
+/// hull window instead (the members would state nothing the interval
+/// does not).
+std::optional<std::vector<double>> roundingMembers(llvm::StringRef Name,
+                                                   const FloatWindow &A) {
+  double LoImage = applyRounding(Name, A.Lo);
+  double HiImage = applyRounding(Name, A.Hi);
+  if (!std::isfinite(LoImage) || !std::isfinite(HiImage))
+    return std::nullopt;
+  double Span = HiImage - LoImage;
+  if (Span < 0.0 || Span > 8.0)
+    return std::nullopt;
+  std::vector<double> Members;
+  for (double V = LoImage; V <= HiImage; V += 1.0)
+    Members.push_back(V);
+  if (Members.empty())
+    return std::nullopt;
+  return Members;
+}
+
+/// Value rounded to Digits decimal places and printed with trailing
+/// zeros dropped — what turns a certified bracket endpoint like
+/// 2.0000000000000004 into the "2" a reader recognizes, and
+/// 1.5707963267948966 into "1.5708". Printed through snprintf's own
+/// %.*f (no locale-dependent formatting reaches here: clang-tidy runs
+/// under the C locale) rather than APFloat's shortest-round-trip
+/// spelling, which would keep every bit of the bracket's own noise.
+std::string roundedDecimal(double Value, int Digits) {
+  char Buffer[64];
+  std::snprintf(Buffer, sizeof(Buffer), "%.*f", Digits, Value);
+  std::string Text(Buffer);
+  if (Text.find('.') != std::string::npos) {
+    while (!Text.empty() && Text.back() == '0')
+      Text.pop_back();
+    if (!Text.empty() && Text.back() == '.')
+      Text.pop_back();
+  }
+  if (Text == "-0")
+    return "0";
+  return Text;
+}
+
+/// The decimal precision a bracket's own endpoints are printed at:
+/// four places, always. Four is what spells asin's upper corner as
+/// the 1.5708 a reader recognizes rather than the full
+/// 1.5707963267948966, and it is enough to keep two endpoints that
+/// genuinely differ from collapsing into one number — a bracket
+/// spanning [-2.3562, -2] must not print as "around -2", which would
+/// state a pin the certified bracket does not carry.
+constexpr int EndpointDigits = 4;
+
+/// True when the bracket's two ends are the SAME number at the
+/// printed precision — the operation's true result is one value,
+/// known only to within the bracket, so the sentence names that value
+/// rather than a degenerate interval.
+bool endpointsAgree(const FloatWindow &Window) {
+  double Scale = std::pow(10.0, EndpointDigits);
+  return std::round(Window.Lo * Scale) == std::round(Window.Hi * Scale);
+}
+
+} // namespace
+
+std::string approximatedWindowSpelling(const FloatWindow &Window) {
+  std::string Lo = roundedDecimal(Window.Lo, EndpointDigits);
+  std::string Hi = roundedDecimal(Window.Hi, EndpointDigits);
+  if (endpointsAgree(Window))
+    return "a k-ulp window around " + Lo;
+  return "a k-ulp window around [" + Lo + ", " + Hi + "]";
+}
+
+std::optional<FloatImage>
+mathCallImage(clang::ASTContext &Context, KernelSeam *Seam,
+              const clang::CompoundStmt *Body, const clang::CallExpr *Call,
+              const std::vector<const clang::Expr *> &EnclosingConditions) {
   const clang::FunctionDecl *Callee = stdFreeFunctionCallee(Call);
   if (!Callee)
     return std::nullopt;
   llvm::StringRef Name = simpleName(Callee);
-  if (Name != "sin" && Name != "cos")
+  if (!isRecognizedMathName(Name))
     return std::nullopt;
-  if (Call->getNumArgs() != 1)
+  unsigned Arity = isBinaryMathName(Name) ? 2u : 1u;
+  if (Call->getNumArgs() != Arity)
     return std::nullopt;
-  // No operand window is read at all: sin/cos are bounded over their
-  // WHOLE domain (see this function's own doc comment in MathSuite.h
-  // for the [c.math] citation and the IEEE-754 NaN-propagation
-  // argument), so the answer does not depend on what floatOperandWindow
-  // would say about the argument.
-  return FloatImage{FloatWindow{-1.0, 1.0}, /*AdmitsNaN=*/true};
+
+  // copysign(m, s): the answer is |m| carrying s's own SIGN BIT. This
+  // is the one shape in the suite a window reader cannot state, since
+  // +0 and −0 occupy the same window but not the same sign bit —
+  // A2.xfer.sign's own copysign_negative_zero_outside turns on exactly
+  // that difference (copysign(1, −0.0) is {−1}, and a checker reading
+  // −0.0 as a plain zero computes {1} and misses it). std::signbit is
+  // what reads the bit; the constant evaluator preserves it, so a
+  // constant s answers one signed value and a non-constant s answers
+  // the exact two-member set.
+  if (Name == "copysign") {
+    std::optional<double> Magnitude =
+        constantDouble(Context, Call->getArg(0));
+    if (!Magnitude || !std::isfinite(*Magnitude))
+      return std::nullopt;
+    double Size = std::fabs(*Magnitude);
+    if (std::optional<double> Sign = constantDouble(Context, Call->getArg(1))) {
+      double Value = std::signbit(*Sign) ? -Size : Size;
+      FloatImage Image{FloatWindow{Value, Value}, /*AdmitsNaN=*/false};
+      Image.Exact = std::vector<double>{Value};
+      return Image;
+    }
+    FloatImage Image{FloatWindow{-Size, Size}, /*AdmitsNaN=*/false};
+    Image.Exact = std::vector<double>{-Size, Size};
+    return Image;
+  }
+
+  // fmin/fmax with one NaN operand: [c.math] pins the answer to the
+  // OTHER operand — "if one argument is a NaN, fmax returns the other
+  // argument" (numerics.tex's c.math synopsis, deferring to the C
+  // standard's own 7.12.12 rows). This is the one min/max shape a
+  // window fold cannot state, since the NaN operand has no window at
+  // all; read it before the fold below rather than declining on it.
+  if ((Name == "fmax" || Name == "fmin") && Body) {
+    for (unsigned Side = 0; Side < 2; ++Side) {
+      if (!namesNaN(Context, Call->getArg(Side)))
+        continue;
+      std::optional<FloatWindow> Other = floatOperandWindow(
+          Context, *Body, Call->getArg(1 - Side), EnclosingConditions);
+      if (!Other)
+        return std::nullopt;
+      FloatImage Image{*Other, /*AdmitsNaN=*/false};
+      if (Other->Lo == Other->Hi)
+        Image.Exact = std::vector<double>{Other->Lo};
+      return Image;
+    }
+  }
+
+  // The exactly-pinned corners, read before any window derivation or
+  // kernel ask: a constant argument the standard fixes a value for
+  // answers that value outright.
+  if (Arity == 1) {
+    if (std::optional<double> X = constantDouble(Context, Call->getArg(0))) {
+      if (std::isfinite(*X)) {
+        if (std::optional<double> Pinned = pinnedExactCorner(Name, *X)) {
+          FloatImage Image{FloatWindow{*Pinned, *Pinned}, /*AdmitsNaN=*/false};
+          Image.Exact = std::vector<double>{*Pinned};
+          return Image;
+        }
+      }
+    }
+  }
+
+  if (Name == "sin" || Name == "cos") {
+    // A compile-time-constant argument that is itself infinite or NaN
+    // pins the WHOLE result to NaN outright ([c.math]'s own
+    // NaN-propagation/pole-at-infinity convention, MathSuite.h's own
+    // doc comment on this fact) — no finite half survives, unlike the
+    // ordinary case just below (A2.xfer.trig's own sin_infinity_outside:
+    // `std::sin(INFINITY)` is EXACTLY {NaN}, not [-1, 1] union {NaN}).
+    if (std::optional<llvm::APFloat> Constant =
+            constantFloatValue(Context, Call->getArg(0))) {
+      if (!Constant->isFinite()) {
+        FloatImage Image{FloatWindow{0.0, 0.0}, /*AdmitsNaN=*/true};
+        Image.NaNOnly = true;
+        return Image;
+      }
+    }
+    // No operand window is read for the ordinary case: sin/cos are
+    // bounded over their WHOLE domain (see this function's own doc
+    // comment in MathSuite.h for the [c.math] citation and the
+    // IEEE-754 NaN-propagation argument), so the answer does not depend
+    // on what floatOperandWindow would say about a FINITE argument.
+    return FloatImage{FloatWindow{-1.0, 1.0}, /*AdmitsNaN=*/true};
+  }
+
+  if (Name == "sqrt") {
+    if (!targetIsIEEEBinary64Public(Context) || !Body)
+      return std::nullopt;
+    std::optional<FloatWindow> Operand = floatOperandWindow(
+        Context, *Body, Call->getArg(0), EnclosingConditions);
+    if (!Operand)
+      return std::nullopt;
+    // [c.math]'s own domain-error convention (math_errhandling):
+    // sqrt of a negative value returns NaN, with no finite branch
+    // reachable — MathSuite.cpp's own checkMathSuite diagnostic already
+    // states this fact for its own report; this is the SAME split,
+    // read here as a containment-ready FloatImage instead of a bare
+    // diagnostic sentence.
+    if (Operand->Hi < 0.0) {
+      FloatImage Image{FloatWindow{0.0, 0.0}, /*AdmitsNaN=*/true};
+      Image.NaNOnly = true;
+      return Image;
+    }
+    if (Operand->Lo >= 0.0)
+      return FloatImage{FloatWindow{std::sqrt(Operand->Lo),
+                                     std::sqrt(Operand->Hi)},
+                        /*AdmitsNaN=*/false};
+    // Straddles zero: the negative sub-range contributes NaN, the
+    // nonnegative sub-range contributes its own exact sqrt image —
+    // sqrt is monotone over the nonnegative half, so [0, Operand->Hi]'s
+    // own image is [0, sqrt(Operand->Hi)].
+    return FloatImage{FloatWindow{0.0, std::sqrt(Operand->Hi)},
+                      /*AdmitsNaN=*/true};
+  }
+
+  if (!Body)
+    return std::nullopt;
+
+  // Both operands' own finite windows, read the same way every other
+  // site in this unit reads them.
+  std::optional<FloatWindow> A =
+      floatOperandWindow(Context, *Body, Call->getArg(0), EnclosingConditions);
+  if (!A)
+    return std::nullopt;
+  std::optional<FloatWindow> B;
+  if (Arity == 2) {
+    B = floatOperandWindow(Context, *Body, Call->getArg(1),
+                            EnclosingConditions);
+    if (!B)
+      return std::nullopt;
+  }
+
+  // The local, exactly-folded families: min/max/abs fold their
+  // endpoints, and the four roundings answer their exact integer
+  // member list. No kernel ask: each is exactly computable from two
+  // finite endpoints, and asking for a bracket over a value the
+  // arithmetic already pins would state less than is known.
+  if (isLocalMinMaxName(Name) || isLocalAbsName(Name)) {
+    return FloatImage{localArithmeticWindow(Name, *A, B ? &*B : nullptr),
+                      /*AdmitsNaN=*/false};
+  }
+  if (isRoundingName(Name)) {
+    FloatImage Image{localArithmeticWindow(Name, *A, nullptr),
+                     /*AdmitsNaN=*/false};
+    Image.Exact = roundingMembers(Name, *A);
+    return Image;
+  }
+
+  // The log family's domain edge at 0: a window entirely at or below
+  // 0 is a fully decided domain violation, exactly {NaN}
+  // (math_errhandling's convention, the same split std::sqrt's own
+  // negative half takes above). Read BEFORE the ask, since no bracket
+  // encloses a result that is not a real number.
+  if (isLogFamily(Name) && A->Hi <= 0.0) {
+    FloatImage Image{FloatWindow{0.0, 0.0}, /*AdmitsNaN=*/true};
+    Image.NaNOnly = true;
+    return Image;
+  }
+
+  // The approximated family: ask the kernel for the certified bracket
+  // it already proves. [c.math] pins none of these exactly (it defers
+  // to the C standard, which allows an implementation-approximated
+  // result), so the answer carries the k-ulp phrasing rather than
+  // claiming the bracket's own endpoints as the result.
+  std::optional<std::string> Op =
+      Arity == 2 ? approximatedBinaryTransferOp(Name)
+                 : approximatedTransferOp(Name);
+  if (!Op)
+    return std::nullopt;
+  if (!Seam || !Seam->IsLive())
+    return std::nullopt;
+  std::optional<std::string> Answer =
+      Arity == 2
+          ? Seam->Ask1("kernel_transfer", binaryTransferWire(*Op, *A, *B))
+          : Seam->Ask1("kernel_transfer", unaryTransferWire(*Op, *A));
+  if (!Answer)
+    return std::nullopt;
+  std::optional<FloatWindow> Window = transferAnswerWindow(*Answer);
+  if (!Window)
+    return std::nullopt;
+  FloatImage Image{*Window, /*AdmitsNaN=*/false};
+  Image.Spelling = approximatedWindowSpelling(*Window);
+  return Image;
 }
 
 void checkMathSuite(
@@ -541,7 +936,7 @@ void checkMathSuite(
     // [c.math.abs] integer overloads are exact on ints, and a
     // float-window decline here would restate a question the integer
     // judge already answers.
-    if (Name == "abs" || Name == "min" || Name == "max") {
+    if (isLocalAbsName(Name) || isLocalMinMaxName(Name)) {
       bool AllIntegerArgs = !Site.Args.empty();
       for (const clang::Expr *Arg : Site.Args)
         if (!Arg->IgnoreParenImpCasts()->getType()->isIntegerType())
@@ -550,167 +945,48 @@ void checkMathSuite(
         continue;
     }
 
-    // hypot: 2-argument only (c.math.hypot3's 3-argument overload is
-    // not read); both operands need a finite FloatWindow.
-    if (Name == "hypot") {
-      if (Site.Args.size() != 2) {
-        Report(Loc, "undetermined: math-operand-window-not-derived "
-                    "(std::hypot's 3-argument overload is not read by "
-                    "this unit)");
-        continue;
-      }
-      std::optional<FloatWindow> A = floatOperandWindow(
-          Context, *Body, Site.Args[0], Site.EnclosingConditions);
-      std::optional<FloatWindow> B = floatOperandWindow(
-          Context, *Body, Site.Args[1], Site.EnclosingConditions);
-      if (!A || !B) {
-        Report(Loc, "undetermined: math-operand-window-not-derived (an "
-                    "operand is not a literal, guarded parameter, or "
-                    "straight-line local with a derivable finite window)");
-        continue;
-      }
+    // ONE derivation serves this loop and the judgment layer alike:
+    // mathCallImage answers every shape the suite reads (the pinned
+    // corners, copysign's sign-bit read, the local min/max/abs/rounding
+    // fold, sqrt's exact domain split, the log family's domain edge,
+    // and the kernel-asked certified brackets). This loop's own job is
+    // only to RECORD the determined window for coverage and to name
+    // the blocking construct when nothing answers — never to re-derive
+    // what the image reader already derives, and never to print a
+    // determination, which is not an error and lands at a line no
+    // marker designates.
+    std::optional<FloatImage> Image =
+        mathCallImage(Context, Seam, Body, Site.Call, Site.EnclosingConditions);
+    if (Image) {
+      // A NaN-admitting image carries no plain FloatWindow to record —
+      // the containment judge at the value's own sink is what reads it.
+      if (!Image->AdmitsNaN)
+        recordRefinedFloatWindow(Site.Call->getSourceRange(), Image->Window,
+                                 "double");
+      continue;
+    }
+
+    if (Name == "hypot" && Site.Args.size() != 2) {
+      Report(Loc, "undetermined: math-operand-window-not-derived "
+                  "(std::hypot's 3-argument overload is not read by "
+                  "this unit)");
+      continue;
+    }
+    if (Name == "sqrt" && !targetIsIEEEBinary64Public(Context)) {
+      Report(Loc, "undetermined: ieee-premise-not-yet-read (is_iec559 "
+                  "does not hold for this target's double format)");
+      continue;
+    }
+    if (approximatedTransferOp(Name) || approximatedBinaryTransferOp(Name)) {
       if (!Seam || !Seam->IsLive()) {
         Report(Loc, "undetermined: the kernel seam did not answer (the "
-                    "hypot bracket could not be asked)");
-        continue;
-      }
-      std::optional<std::string> Answer =
-          Seam->Ask1("kernel_transfer", binaryTransferWire("js.hypot", *A, *B));
-      std::optional<FloatWindow> Window =
-          Answer ? transferAnswerWindow(*Answer) : std::nullopt;
-      if (!Window) {
-        Report(Loc, "undetermined: the kernel seam did not answer (the "
-                    "hypot bracket question returned nothing usable)");
-        continue;
-      }
-      recordRefinedFloatWindow(Site.Call->getSourceRange(), *Window, "double");
-      continue;
-    }
-
-    if (Site.Args.size() != 1) {
-      // min/max take two arguments; every other recognized name is
-      // unary. A min/max call falls through to the two-argument branch
-      // below instead.
-      if (!(Name == "min" || Name == "max") || Site.Args.size() != 2) {
-        Report(Loc, "undetermined: math-operand-window-not-derived "
-                    "(an unexpected argument count for a recognized "
-                    "<cmath> name)");
+                    "approximated-function bracket could not be asked)");
         continue;
       }
     }
-
-    std::optional<FloatWindow> A = floatOperandWindow(
-        Context, *Body, Site.Args[0], Site.EnclosingConditions);
-    std::optional<FloatWindow> B;
-    if (Site.Args.size() == 2)
-      B = floatOperandWindow(Context, *Body, Site.Args[1],
-                              Site.EnclosingConditions);
-
-    // sin/cos over an operand with no derivable finite window: the
-    // whole-domain [-1, 1] union {NaN} fact IS derivable here (see
-    // mathCallImage's own doc comment for the [c.math] citation and
-    // the IEEE-754 argument), but this loop only ever REPORTS a
-    // FloatWindow (recordRefinedFloatWindow) or a plain diagnostic
-    // sentence — neither carries a NaN-admitting set, and printing the
-    // fact as a diagnostic here would be reporting a claim no
-    // containment judge has actually consumed, exactly the
-    // moved-between-buckets outcome this checker's own doctrine
-    // forbids. So this site still falls through to the generic decline
-    // below (a real undetermined, not a dressed-up one) until
-    // DeclaredJudgment's float containment ladder is the one asking for
-    // the fact through mathCallImage below.
-    if (!A || (Site.Args.size() == 2 && !B)) {
-      Report(Loc, "undetermined: math-operand-window-not-derived (an "
-                  "operand is not a literal, guarded parameter, or "
-                  "straight-line local with a derivable finite window)");
-      continue;
-    }
-
-    // math.3: min/max/abs/rounding — local, exact, no kernel ask.
-    if (Name == "min" || Name == "max" || Name == "abs" ||
-        isRoundingName(Name)) {
-      FloatWindow Window =
-          localArithmeticWindow(Name, *A, B ? &*B : nullptr);
-      recordRefinedFloatWindow(Site.Call->getSourceRange(), Window, "double");
-      continue;
-    }
-
-    // math.2: log family's domain edge at 0. A window entirely at or
-    // below 0 is a fully decided domain violation — DETERMINED, not
-    // undetermined, per this unit's own header comment: math_errhandling
-    // (numerics.tex's c.math synopsis, MATH_ERRNO/MATH_ERREXCEPT) is the
-    // deferred-to-C convention this decision cites truthfully rather
-    // than inventing a C++-specific rule; sqrt(negative) below takes
-    // the mirrored NaN outcome.
-    if (isLogFamily(Name) && A->Hi <= 0.0) {
-      Report(Loc,
-             "determined: log-domain-error (the argument's window is "
-             "entirely at or below 0; std::log/log2/log10 defer to the "
-             "C standard's math_errhandling pole/domain-error convention "
-             "for this input — a pole error at exactly 0, a domain error "
-             "for a negative argument)");
-      continue;
-    }
-
-    // math.1: sqrt is exactly pinned once is_iec559 is confirmed —
-    // IEC 60559 requires sqrt to be correctly rounded, so the exact
-    // endpoint images are the answer, not a certified bracket.
-    if (Name == "sqrt") {
-      if (!targetIsIEEEBinary64Public(Context)) {
-        Report(Loc, "undetermined: ieee-premise-not-yet-read (is_iec559 "
-                    "does not hold for this target's double format)");
-        continue;
-      }
-      if (A->Hi < 0.0) {
-        Report(Loc,
-               "determined: sqrt-domain-error (the argument's window is "
-               "entirely negative; C's domain-error convention returns "
-               "NaN for std::sqrt of a negative argument, per this "
-               "unit's own math_errhandling comment)");
-        continue;
-      }
-      if (A->Lo < 0.0) {
-        // straddles zero: the walk does not yet split a domain-crossing
-        // sqrt operand into its nonnegative image plus a NaN half (the
-        // same split the Go adapter's domainSplitImage performs) — name
-        // the construct rather than approximate it.
-        Report(Loc, "undetermined: math-operand-window-not-derived "
-                    "(std::sqrt's argument window straddles zero; the "
-                    "split into a nonnegative exact image and a "
-                    "negative-domain NaN is not built)");
-        continue;
-      }
-      FloatWindow Window{std::sqrt(A->Lo), std::sqrt(A->Hi)};
-      recordRefinedFloatWindow(Site.Call->getSourceRange(), Window, "double");
-      continue;
-    }
-
-    // math.1: the approximated family — cbrt/exp/log/log2/log10/sin/
-    // cos/tan past their domain edge — asks the kernel seam for the
-    // certified bracket, exactly mirroring the Go adapter's own
-    // unaryTransfer.
-    std::optional<std::string> Op = approximatedTransferOp(Name);
-    if (!Op) {
-      Report(Loc, "undetermined: math-operand-window-not-derived "
-                  "(an unrecognized <cmath> shape)");
-      continue;
-    }
-    if (!Seam || !Seam->IsLive()) {
-      Report(Loc, "undetermined: the kernel seam did not answer (the "
-                  "approximated-function bracket could not be asked)");
-      continue;
-    }
-    std::optional<std::string> Answer =
-        Seam->Ask1("kernel_transfer", unaryTransferWire(*Op, *A));
-    std::optional<FloatWindow> Window =
-        Answer ? transferAnswerWindow(*Answer) : std::nullopt;
-    if (!Window) {
-      Report(Loc, "undetermined: the kernel seam did not answer (the "
-                  "approximated-function bracket question returned "
-                  "nothing usable)");
-      continue;
-    }
-    recordRefinedFloatWindow(Site.Call->getSourceRange(), *Window, "double");
+    Report(Loc, "undetermined: math-operand-window-not-derived (an "
+                "operand is not a literal, guarded parameter, or "
+                "straight-line local with a derivable finite window)");
   }
 }
 

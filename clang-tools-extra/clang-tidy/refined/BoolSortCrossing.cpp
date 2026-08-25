@@ -1,11 +1,3 @@
-//===----------------------------------------------------------------------===//
-//
-// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
-// See https://llvm.org/LICENSE.txt for license information.
-// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//
-//===----------------------------------------------------------------------===//
-
 #include "BoolSortCrossing.h"
 #include "WindowNarrowing.h"
 #include "clang/AST/ASTContext.h"
@@ -57,6 +49,14 @@ public:
 
     const clang::ParmVarDecl *Source = signedParam(Init);
     if (!Source)
+      return true;
+
+    // The SOURCE must be int-sorted for this to be a crossing at all. A
+    // bool source into a bool target crosses no sort — it is the same
+    // two-element set on both sides — so it is excluded by name here
+    // rather than by signedIntegerWindow's own answer, which windows
+    // bool as [0, 1] like any other integer sort.
+    if (isBoolType(Source->getType()))
       return true;
 
     if (!signedIntegerWindow(Context, Source->getType()))

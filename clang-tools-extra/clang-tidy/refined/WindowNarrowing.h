@@ -1,10 +1,3 @@
-//===----------------------------------------------------------------------===//
-//
-// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
-// See https://llvm.org/LICENSE.txt for license information.
-// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//
-//===----------------------------------------------------------------------===//
 //
 // The shared window-narrowing helpers GuardedDivide.cpp,
 // SignedOverflow.cpp, GuardedIndex.cpp, EnumWindow.cpp, and
@@ -49,9 +42,21 @@ namespace clang::tidy::refined {
 /// 32 — the same shape serves int16_t divisors alongside int32_t,
 /// bounded to widths an int64_t can hold exactly (up to 64 bits) so
 /// the boundary values need no arbitrary-precision string building.
+///
+/// Exact carries the SCATTER a fully-known construction proves, when
+/// one is known — a membership guard over a local const array of
+/// integer literals (`find(allowed, x) != allowed.end()`) proves x is
+/// one of the array's own members, not merely inside their hull, so
+/// Exact holds the sorted, deduplicated member list alongside Lo/Hi
+/// (which stay the members' hull, the same window every OTHER reader
+/// of this struct already consults). std::nullopt whenever no guard
+/// along the way proved a closed member list — the ordinary case,
+/// where Lo/Hi is the whole claim. A construct that is fully known
+/// owes its exact set, not just its hull.
 struct SignedWindow {
   int64_t Lo;
   int64_t Hi;
+  std::optional<std::vector<int64_t>> Exact;
 };
 
 /// Recognizes T as a fixed-width SIGNED integer type and returns its
@@ -73,6 +78,14 @@ std::optional<SignedWindow> signedIntegerWindow(clang::ASTContext &Context,
 /// subscript's index.
 const clang::ParmVarDecl *signedParam(const clang::Expr *E);
 
+/// The same peel widened to ANY named variable — a parameter or a
+/// LOCAL. The narrowing readers below key on this, so a guard stating
+/// literal bounds on a local (`if (decoded >= 0 && decoded <= 150)`)
+/// narrows that local's window through the same table a guard on a
+/// parameter narrows a parameter's. A ParmVarDecl IS-A VarDecl, so a
+/// caller holding a parameter compares equal exactly as before.
+const clang::VarDecl *namedVar(const clang::Expr *E);
+
 /// The integer literal an expression names, or nothing.
 std::optional<int64_t> integerLiteralValue(const clang::Expr *E);
 
@@ -89,10 +102,13 @@ localArrayLiteralMembers(const clang::Expr *E);
 /// `param >= 1` lifts the low bound to 1, `param <= 100` drops the
 /// high bound to 100, and the mirrored spellings (`1 <= param`) say
 /// the same thing with the sides swapped. Returns false when the
-/// comparison is not one this reads, leaving Window untouched.
+/// comparison is not one this reads, leaving Window untouched. Truth
+/// selects which side of the comparison is read: true narrows by the
+/// condition itself, false narrows by its complement
+/// (narrowWindowByConditionFalse's own reading).
 bool applyComparisonBound(const clang::Expr *Cond,
-                          const clang::ParmVarDecl *Param,
-                          SignedWindow &Window);
+                          const clang::VarDecl *Param,
+                          SignedWindow &Window, bool Truth);
 
 /// The window a THEN-branch condition proves for Param, when every leaf
 /// of that condition is a comparison against an integer literal joined
@@ -103,7 +119,7 @@ bool applyComparisonBound(const clang::Expr *Cond,
 /// them. An `||`, a comparison against a non-literal, or any other
 /// shape answers nothing rather than a partial narrowing.
 bool narrowWindowByCondition(const clang::Expr *Cond,
-                             const clang::ParmVarDecl *Param,
+                             const clang::VarDecl *Param,
                              SignedWindow &Window);
 
 /// The FALSE side of the same reading: what Cond being false proves
@@ -113,7 +129,7 @@ bool narrowWindowByCondition(const clang::Expr *Cond,
 /// false proves `x >= lo`). `&&` under falsity proves no single window
 /// (either conjunct alone could have failed) and narrows nothing.
 bool narrowWindowByConditionFalse(const clang::Expr *Cond,
-                                  const clang::ParmVarDecl *Param,
+                                  const clang::VarDecl *Param,
                                   SignedWindow &Window);
 
 /// Derives a LOCAL VarDecl's SignedWindow at a use site by reading its

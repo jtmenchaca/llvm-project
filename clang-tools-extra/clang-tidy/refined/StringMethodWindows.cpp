@@ -1,11 +1,3 @@
-//===----------------------------------------------------------------------===//
-//
-// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
-// See https://llvm.org/LICENSE.txt for license information.
-// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//
-//===----------------------------------------------------------------------===//
-
 #include "StringMethodWindows.h"
 #include "DeclNames.h"
 #include "RefinedWindows.h"
@@ -55,6 +47,32 @@ bool isStdString(const clang::CXXRecordDecl *Record) {
 /// states (this unit does not depend on either file).
 const clang::StringLiteral *literalInitializer(const clang::Expr *Receiver) {
   Receiver = Receiver->IgnoreParenImpCasts();
+
+  // A std::string built right where it is used -- `std::string("AB").size()`
+  // -- names its own literal with no variable in between. Measured
+  // (`pnpm cpp:ast:dump ... A3.xfer.length.cpp`, emoji_size_outside): the
+  // receiver arrives as MaterializeTemporaryExpr > CXXFunctionalCastExpr >
+  // CXXBindTemporaryExpr > CXXConstructExpr > the StringLiteral, so the
+  // three temporary/cast wrappers come off before the CXXConstructExpr
+  // read below. Without this the receiver falls to the DeclRefExpr read
+  // and declines, even though its bytes are fully known.
+  if (const auto *Materialize =
+          clang::dyn_cast<clang::MaterializeTemporaryExpr>(Receiver))
+    Receiver = Materialize->getSubExpr()->IgnoreParenImpCasts();
+  if (const auto *FunctionalCast =
+          clang::dyn_cast<clang::CXXFunctionalCastExpr>(Receiver))
+    Receiver = FunctionalCast->getSubExpr()->IgnoreParenImpCasts();
+  if (const auto *Bind =
+          clang::dyn_cast<clang::CXXBindTemporaryExpr>(Receiver))
+    Receiver = Bind->getSubExpr()->IgnoreParenImpCasts();
+  if (const auto *Temporary =
+          clang::dyn_cast<clang::CXXConstructExpr>(Receiver)) {
+    if (Temporary->getNumArgs() != 1)
+      return nullptr;
+    return clang::dyn_cast<clang::StringLiteral>(
+        Temporary->getArg(0)->IgnoreParenImpCasts());
+  }
+
   const auto *Ref = clang::dyn_cast<clang::DeclRefExpr>(Receiver);
   if (!Ref)
     return nullptr;
@@ -74,7 +92,22 @@ const clang::StringLiteral *literalInitializer(const clang::Expr *Receiver) {
 /// non-negative case every size_type position needs (size_type is
 /// unsigned; a negative literal argument is never this call's own
 /// well-formed usage).
+///
+/// An OMITTED argument is read through to the parameter's own default
+/// expression ([dcl.fct.default]) first. Measured (`pnpm cpp:ast:dump
+/// ... A3.xfer.search.cpp`, find_literal_inside): `s.find("z")` arrives
+/// with TWO arguments -- the needle, and a CXXDefaultArgExpr >
+/// ImplicitCastExpr <IntegralCast> > IntegerLiteral 0 for the `pos`
+/// position [string.find] declares as `size_type pos = 0`.
+/// integerLiteralValue's own IgnoreParenImpCasts does not strip a
+/// CXXDefaultArgExpr, so without this read every defaulted-pos find call
+/// declined its exact answer and fell to the position-or-npos hull --
+/// the same peel CallResultWindow.cpp already states for its own
+/// defaulted-argument position.
 std::optional<int64_t> constantSizeArg(const clang::Expr *E) {
+  if (const auto *DefaultArg = clang::dyn_cast<clang::CXXDefaultArgExpr>(
+          E->IgnoreParenImpCasts()))
+    E = DefaultArg->getExpr();
   std::optional<int64_t> V = integerLiteralValue(E);
   if (V && *V >= 0)
     return V;

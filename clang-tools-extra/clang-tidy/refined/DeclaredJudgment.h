@@ -1,10 +1,3 @@
-//===----------------------------------------------------------------------===//
-//
-// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
-// See https://llvm.org/LICENSE.txt for license information.
-// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//
-//===----------------------------------------------------------------------===//
 //
 // The declared-refinement JUDGMENT unit: DeclaredRefinement.cpp reads
 // what a `rfl::Validator<T, C...>` field/parameter/variable DECLARES;
@@ -22,9 +15,15 @@
 //
 //   declare.1 (numeric windows — Minimum/Maximum/Exclusive*): judged
 //   directly. A LITERAL flowing value is decided outright against the
-//   declared window (two int64 comparisons, no kernel ask). A WINDOWED
-//   LOCAL is a kernel question: kernel_scalar_subset(flowingWindowWire,
-//   declaredWindowWire).
+//   declared window (two int64 comparisons, no kernel ask). A flowing
+//   value narrowed to an EXACT SCATTER by a membership guard
+//   (WindowNarrowing.h's SignedWindow::Exact — `find(allowed, x) !=
+//   allowed.end()` over a local const array of integer literals) is
+//   likewise decided directly, member by member against the declared
+//   window (no kernel ask — the declared side is always a plain
+//   window, so per-member containment is two int64 comparisons each).
+//   A WINDOWED LOCAL with no such scatter is a kernel question:
+//   kernel_scalar_subset(flowingWindowWire, declaredWindowWire).
 //
 //   declare.2 (rfl::Literal's own closed string-member set — reflect-
 //   cpp's ONLY exact-value-set construct; Literal.hpp:45 fixes its

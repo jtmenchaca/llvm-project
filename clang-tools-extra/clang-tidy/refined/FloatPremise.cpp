@@ -1,11 +1,3 @@
-//===----------------------------------------------------------------------===//
-//
-// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
-// See https://llvm.org/LICENSE.txt for license information.
-// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//
-//===----------------------------------------------------------------------===//
-
 #include "FloatPremise.h"
 #include "MathSuite.h"
 #include "clang/AST/ASTContext.h"
@@ -199,6 +191,9 @@ assignedFloatValueWindow(clang::ASTContext &Context,
 ///   - Var's address is ever taken anywhere in Body (an aliased local's
 ///     value may change through the alias between statements this walk
 ///     reads as sequential).
+///   - Var is ever passed to a non-const lvalue-reference parameter
+///     anywhere in Body — the callee may store through that reference,
+///     the same unread write an address alias can make.
 ///   - Any assignment's RHS (or the declaration's own initializer) is
 ///     not a float literal and not a recognized no-seam <cmath> call
 ///     (assignedFloatValueWindow's own noSeamMathCallWindow read) —
@@ -238,6 +233,49 @@ localFloatVarWindowAtUse(clang::ASTContext &Context,
   AddressTakenVisitor AddrVisitor(Var);
   AddrVisitor.TraverseStmt(const_cast<clang::CompoundStmt *>(&Body));
   if (AddrVisitor.AddressTaken)
+    return std::nullopt;
+
+  // A call passing Var to a non-const lvalue-reference parameter can
+  // store through that reference, exactly the way an alias through a
+  // taken address can — `double parsed = 0;
+  // std::from_chars(first, last, parsed);` leaves parsed holding the
+  // parsed value ([charconv.from.chars]: "value is set to the parsed
+  // value"), not its initializer. The statement walk below reads plain
+  // assignments only, so it would carry the initializer's window past
+  // such a call and answer a value the program never has. Decline the
+  // whole derivation instead, the same way an address-taken local
+  // declines. A const& parameter only reads Var and is left alone.
+  class ReferenceWriteVisitor
+      : public clang::RecursiveASTVisitor<ReferenceWriteVisitor> {
+  public:
+    explicit ReferenceWriteVisitor(const clang::VarDecl &Var) : Var(Var) {}
+    bool VisitCallExpr(clang::CallExpr *Call) {
+      const clang::FunctionDecl *Callee = Call->getDirectCallee();
+      if (!Callee)
+        return true;
+      unsigned Count =
+          std::min<unsigned>(Call->getNumArgs(), Callee->getNumParams());
+      for (unsigned I = 0; I != Count; ++I) {
+        clang::QualType ParamType = Callee->getParamDecl(I)->getType();
+        if (!ParamType->isLValueReferenceType())
+          continue;
+        if (ParamType.getNonReferenceType().isConstQualified())
+          continue;
+        const auto *Ref = clang::dyn_cast<clang::DeclRefExpr>(
+            Call->getArg(I)->IgnoreParenImpCasts());
+        if (Ref && Ref->getDecl() == &Var)
+          WrittenByReference = true;
+      }
+      return true;
+    }
+    bool WrittenByReference = false;
+
+  private:
+    const clang::VarDecl &Var;
+  };
+  ReferenceWriteVisitor RefVisitor(Var);
+  RefVisitor.TraverseStmt(const_cast<clang::CompoundStmt *>(&Body));
+  if (RefVisitor.WrittenByReference)
     return std::nullopt;
 
   clang::SourceManager &SM = Context.getSourceManager();
@@ -562,14 +600,25 @@ bool siteLevelFastMathActive(const clang::BinaryOperator *BO,
 /// from a bare one before it decides whether to report.
 void collectAndGuardLeaves(const clang::Expr *Cond,
                             std::vector<const clang::Expr *> &Leaves) {
-  const auto *Bin =
-      clang::dyn_cast<clang::BinaryOperator>(Cond->IgnoreParenImpCasts());
-  if (Bin && Bin->getOpcode() == clang::BO_LAnd) {
+  const clang::Expr *Stripped = Cond->IgnoreParenImpCasts();
+  Leaves.push_back(Stripped);
+  // `&&`, `||`, and `!` are all guard structure, not guard leaves: a
+  // comparison underneath any of them is still a comparison the
+  // narrowing machinery owns for this position, so it is marked too.
+  // Peeling only `&&` left `!(x < 0)`'s own inner comparison unmarked
+  // (measured on A2.guard.eq's self_eq_excludes_nan, whose
+  // `!(x < 0) && !(x > 1) && x == x` guard reported two bare-comparison
+  // undetermineds for leaves the guard fold already reads).
+  if (const auto *Bin = clang::dyn_cast<clang::BinaryOperator>(Stripped);
+      Bin && (Bin->getOpcode() == clang::BO_LAnd ||
+              Bin->getOpcode() == clang::BO_LOr)) {
     collectAndGuardLeaves(Bin->getLHS(), Leaves);
     collectAndGuardLeaves(Bin->getRHS(), Leaves);
     return;
   }
-  Leaves.push_back(Cond->IgnoreParenImpCasts());
+  if (const auto *Not = clang::dyn_cast<clang::UnaryOperator>(Stripped);
+      Not && Not->getOpcode() == clang::UO_LNot)
+    collectAndGuardLeaves(Not->getSubExpr(), Leaves);
 }
 
 /// One RecursiveASTVisitor collecting the three float-axis shapes this
@@ -628,7 +677,17 @@ public:
   bool TraverseIfStmt(clang::IfStmt *If) {
     if (const clang::Expr *Cond = If->getCond()) {
       collectAndGuardLeaves(Cond, GuardLeaves);
-      if (!TraverseStmt(const_cast<clang::Expr *>(Cond)))
+      // Arithmetic INSIDE a guard condition (`std::abs(a - b) < 1e-9`)
+      // produces no value any sink consumes — its whole result is the
+      // branch test, which the narrowing machinery reads on its own
+      // terms. Reporting an operand window for it names a construct at a
+      // position nothing judges, so the condition is walked with
+      // collection suspended: guard leaves are still recorded above, and
+      // the THEN-branch below still collects normally.
+      ++InsideGuardCondition;
+      bool Continue = TraverseStmt(const_cast<clang::Expr *>(Cond));
+      --InsideGuardCondition;
+      if (!Continue)
         return false;
     }
 
@@ -658,7 +717,8 @@ public:
     if ((BO->isAdditiveOp() || BO->getOpcode() == clang::BO_Mul) &&
         isBinaryFloatType(BO->getLHS()->getType()) &&
         isBinaryFloatType(BO->getRHS()->getType())) {
-      Arithmetic.push_back({BO, ActiveConditions});
+      if (InsideGuardCondition == 0)
+        Arithmetic.push_back({BO, ActiveConditions});
       return true;
     }
 
@@ -700,6 +760,9 @@ private:
   clang::ASTContext &Context;
   std::vector<const clang::Expr *> GuardLeaves;
   std::vector<const clang::Expr *> ActiveConditions;
+  /// Nesting depth inside an `if` condition — nonzero while the walk is
+  /// under a guard test, where an arithmetic site has no consumer.
+  int InsideGuardCondition = 0;
 };
 
 } // namespace

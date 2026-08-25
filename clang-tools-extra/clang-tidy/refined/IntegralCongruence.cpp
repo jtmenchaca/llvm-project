@@ -1,14 +1,10 @@
-//===----------------------------------------------------------------------===//
-//
-// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
-// See https://llvm.org/LICENSE.txt for license information.
-// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//
-//===----------------------------------------------------------------------===//
-
 #include "IntegralCongruence.h"
+#include "clang/AST/ASTContext.h"
+#include "clang/AST/Type.h"
+#include <algorithm>
 #include <cstdint>
 #include <optional>
+#include <vector>
 
 namespace clang::tidy::refined {
 
@@ -140,6 +136,83 @@ std::optional<SignedWindow> unsignedWrapWindow(const SignedWindow &A,
   return reduceThroughCongruence(
       MathLo, MathHi, Modulus, DestLo, DestHi,
       [Modulus](int64_t Value) { return unsignedResidue(Value, Modulus); });
+}
+
+std::optional<SignedWindow> integralConversionWindow(clang::ASTContext &Context,
+                                                     const SignedWindow &Source,
+                                                     clang::QualType Dest) {
+  clang::QualType Canonical = Dest.getCanonicalType();
+  if (!Canonical->isIntegerType() || Canonical->isBooleanType())
+    return std::nullopt;
+
+  // A destination at least as wide as int64 and NOT narrower in either
+  // direction than the source window already reaches: every int64 value
+  // this representation can carry is representable there, so
+  // [conv.integral]'s congruence is the identity and the window crosses
+  // unchanged. Read before signedIntegerWindow, which declines these
+  // widths outright (uint64_t's own top half does not fit an int64) —
+  // declining a WIDENING conversion would lose a window the clause
+  // determines exactly.
+  unsigned DestWidth = Context.getIntWidth(Canonical);
+  bool DestUnsigned = Canonical->isUnsignedIntegerType();
+  if (DestWidth >= 64 && (!DestUnsigned || Source.Lo >= 0))
+    return Source;
+
+  // The destination's own representable range — the same reader every
+  // sibling here uses, which already declines bool and any width this
+  // int64 representation cannot hold exactly.
+  std::optional<SignedWindow> Destination = signedIntegerWindow(Context, Dest);
+  if (!Destination)
+    return std::nullopt;
+
+  // A source window already wholly inside the destination's range: each
+  // source value is already the unique value of the destination type
+  // congruent to itself modulo 2^N, so [conv.integral]'s congruence is
+  // the identity and the window crosses unchanged, scatter included.
+  if (Source.Lo >= Destination->Lo && Source.Hi <= Destination->Hi)
+    return Source;
+
+  if (DestWidth == 0 || DestWidth > 63)
+    return std::nullopt;
+  int64_t Modulus = int64_t(1) << DestWidth;
+
+  auto residueOf = [&](int64_t Value) {
+    return DestUnsigned ? unsignedResidue(Value, Modulus)
+                        : congruentValue(Value, DestWidth, Modulus);
+  };
+
+  std::optional<SignedWindow> Reduced =
+      DestUnsigned ? unsignedCongruenceWindow(Source, DestWidth)
+                   : narrowingCongruenceWindow(Source, DestWidth);
+  if (!Reduced)
+    return std::nullopt;
+
+  // A fully-known source scatter stays fully known through the
+  // conversion: [conv.integral] maps each member to its own unique
+  // congruent value, so the image is that value list, sorted and
+  // deduplicated. This is what keeps `static_cast<uint8_t>(300)` the
+  // exact set {44} rather than a hull.
+  if (Source.Exact) {
+    std::vector<int64_t> Mapped;
+    for (int64_t Member : *Source.Exact)
+      Mapped.push_back(residueOf(Member));
+    std::sort(Mapped.begin(), Mapped.end());
+    Mapped.erase(std::unique(Mapped.begin(), Mapped.end()), Mapped.end());
+    if (!Mapped.empty()) {
+      SignedWindow Image{Mapped.front(), Mapped.back(), std::move(Mapped)};
+      return Image;
+    }
+  }
+
+  // A single-valued source window with no recorded scatter is still a
+  // fully-known construction — its image is the one congruent value, and
+  // it owes that exact set the same way the scatter path above does.
+  if (Source.Lo == Source.Hi) {
+    int64_t Value = residueOf(Source.Lo);
+    return SignedWindow{Value, Value, std::vector<int64_t>{Value}};
+  }
+
+  return Reduced;
 }
 
 } // namespace clang::tidy::refined

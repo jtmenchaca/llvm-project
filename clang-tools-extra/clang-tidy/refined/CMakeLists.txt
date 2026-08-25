@@ -15,7 +15,12 @@ add_clang_library(clangTidyRefinedModule STATIC
   RefinedTidyModule.cpp
   RefinedWindows.cpp
   KernelSeam.cpp
-  WindowNarrowing.cpp
+  WindowNarrowing/Bounds.cpp
+  WindowNarrowing/Membership.cpp
+  WindowNarrowing/Condition.cpp
+  WindowNarrowing/LocalWindow.cpp
+  WindowNarrowing/GuardedParam.cpp
+  WindowNarrowing/Wire.cpp
   GuardedDivide.cpp
   SignedOverflow.cpp
   GuardedIndex.cpp
@@ -32,7 +37,13 @@ add_clang_library(clangTidyRefinedModule STATIC
   FactExport.cpp
   LocalEscape.cpp
   UninitializedRead.cpp
-  NullDereference.cpp
+  # NullDereference/Check.cpp owns checkNullDereferences.
+  NullDereference/Check.cpp
+  NullDereference/State.cpp
+  NullDereference/Guards.cpp
+  NullDereference/SmartPointer.cpp
+  NullDereference/Collect.cpp
+  NullDereference/Diagnose.cpp
   HeapDiscipline.cpp
   IteratorInvalidation.cpp
   AggregateMemberShape.cpp
@@ -44,8 +55,17 @@ add_clang_library(clangTidyRefinedModule STATIC
   ExternalModule.cpp
   BindingConversions.cpp
   ForeignEdge.cpp
+  ForeignEdge/Fact.cpp
+  ForeignEdge/Recognize.cpp
+  ForeignEdge/Absence.cpp
+  ForeignEdge/Ceiling.cpp
   MathSuite.cpp
-  LoopWalk.cpp
+  # LoopWalk/Check.cpp owns checkLoopWalk.
+  LoopWalk/Check.cpp
+  LoopWalk/Head.cpp
+  LoopWalk/Bound.cpp
+  LoopWalk/Accumulation.cpp
+  LoopWalk/Consumption.cpp
   StringSets.cpp
   StringMethodWindows.cpp
   IsoDatetimeOutput.cpp
@@ -56,7 +76,42 @@ add_clang_library(clangTidyRefinedModule STATIC
   Shifts.cpp
   Powers.cpp
   IntegralCongruence.cpp
-  DeclaredJudgment.cpp
+  # DeclaredJudgment/Check.cpp owns checkDeclaredJudgments.
+  DeclaredJudgment/Check.cpp
+  DeclaredJudgment/Diagnose.cpp
+  DeclaredJudgment/Collect/Absence.cpp
+  DeclaredJudgment/Collect/DeadGuard.cpp
+  DeclaredJudgment/Collect/Golden.cpp
+  DeclaredJudgment/Collect/Sites.cpp
+  DeclaredJudgment/FlowFacts/SingleAssignment.cpp
+  DeclaredJudgment/FlowFacts/GuardNaming.cpp
+  DeclaredJudgment/FlowFacts/SwitchArms.cpp
+  DeclaredJudgment/FlowFacts/OptionalDeref.cpp
+  DeclaredJudgment/FlowFacts/RawPointerDeref.cpp
+  DeclaredJudgment/FlowFacts/FunctionIdentity.cpp
+  DeclaredJudgment/FlowFacts/ParamCompoundAssign.cpp
+  DeclaredJudgment/FlowFacts/FlowingWindow.cpp
+  DeclaredJudgment/FlowFacts/LoopWindows.cpp
+  DeclaredJudgment/SelfType.cpp
+  DeclaredJudgment/Literal.cpp
+  DeclaredJudgment/Size.cpp
+  DeclaredJudgment/Numeric/Float.cpp
+  DeclaredJudgment/Numeric/FloatGuards.cpp
+  DeclaredJudgment/Numeric/FloatTransfer.cpp
+  DeclaredJudgment/Numeric/FloatToInt.cpp
+  DeclaredJudgment/Numeric/Boolean.cpp
+  DeclaredJudgment/Numeric/TruncGuard.cpp
+  DeclaredJudgment/Numeric/TransferCalls.cpp
+  DeclaredJudgment/Numeric/TransferOps.cpp
+  DeclaredJudgment/Numeric/Transfer.cpp
+  DeclaredJudgment/Numeric/Integer.cpp
+  DeclaredJudgment/Pattern/StringImage.cpp
+  DeclaredJudgment/Pattern/LengthGuards.cpp
+  DeclaredJudgment/Pattern/Fill.cpp
+  DeclaredJudgment/Pattern/Derive.cpp
+  DeclaredJudgment/Pattern/ToStringGrammar.cpp
+  DeclaredJudgment/Pattern/JudgeImage.cpp
+  DeclaredJudgment/Pattern/Judge.cpp
   RelationalFacts.cpp
   StatementWalk.cpp
   CallResultWindow.cpp
@@ -66,7 +121,16 @@ add_clang_library(clangTidyRefinedModule STATIC
   StaticMemberWindow.cpp
   PairConstructionWindow.cpp
   ChronoInstant.cpp
-  ChronoCalendar.cpp
+  # ChronoCalendar.cpp left on disk as the pre-split snapshot; the
+  # live Implementation is ChronoCalendar/*.cpp (Check.cpp owns
+  # checkChronoCalendars).
+  ChronoCalendar/Check.cpp
+  ChronoCalendar/Peel.cpp
+  ChronoCalendar/LiteralYmd.cpp
+  ChronoCalendar/Ok.cpp
+  ChronoCalendar/KernelAsk.cpp
+  ChronoCalendar/Parse.cpp
+  ChronoCalendar/Collect.cpp
   LambdaCaptureWindow.cpp
 
   LINK_LIBS

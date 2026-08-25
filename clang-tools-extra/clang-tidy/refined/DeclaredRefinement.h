@@ -1,10 +1,3 @@
-//===----------------------------------------------------------------------===//
-//
-// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
-// See https://llvm.org/LICENSE.txt for license information.
-// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//
-//===----------------------------------------------------------------------===//
 //
 // The declared-refinement recognition unit: C++'s zod/pydantic analog is
 // reflect-cpp (elected 2026-08-22, JT ruling) because its constraints are
@@ -187,6 +180,25 @@ struct DeclaredRefinement {
   std::string UnderlyingTypeSpelling;
   std::vector<DeclaredConstraint> Constraints;
   bool Absent = false;
+  /// The declared position's own TYPE NAME as written at the recognized
+  /// site — the `using Age = rfl::Validator<...>` alias identifier
+  /// ("Age"), not the underlying value type (UnderlyingTypeSpelling,
+  /// "int32_t") and not the field/variable/parameter this Validator
+  /// happens to sit on. Read directly off the QualType readValidator
+  /// was first handed, before any Validator/Pattern/optional peeling —
+  /// clang's own printer keeps a typedef's spelled name by default, so
+  /// `Unit u = x;`'s QualType prints "Unit" even though its canonical
+  /// form is `rfl::Validator<double, ...>`. Empty when the declared
+  /// position has no such spelled alias (a bare, un-aliased
+  /// `rfl::Validator<...>` written out in full at the declaration —
+  /// not a shape any fixture in this corpus uses, but not assumed
+  /// impossible). The diagnostic slot that names "type '...'" reads
+  /// this field (lowercased, matching every fixture marker's own
+  /// lowercase spelling — "age", "unit", "wide"), never TargetName
+  /// (the field/variable identifier, a different fact entirely: TWO
+  /// fields of the same declared type have the same AliasName but
+  /// different TargetNames).
+  std::string AliasName;
 };
 
 /// Report(Loc, Message) is called once per recognized `rfl::Validator<T,
