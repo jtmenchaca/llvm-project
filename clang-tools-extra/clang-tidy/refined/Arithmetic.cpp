@@ -1,4 +1,6 @@
 #include "Arithmetic.h"
+#include "DeclaredJudgment/Diagnose.h"
+#include "DerivationTrace.h"
 #include "RefinedWindows.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
@@ -169,6 +171,15 @@ void checkArithmeticWindows(
   Collector.TraverseStmt(Function->getBody());
 
   for (const ArithmeticCollector::Found &Found : Collector.Sites) {
+    // The DISPATCH seam for this reader's own answer about Found,
+    // mirroring ChronoInstant.cpp's checkChronoInstants: opened per
+    // arithmetic site rather than per function, since without a span
+    // open declineSpan writes onto no span at all — the Report below
+    // then reported an undetermined whose trace carried no declined
+    // span, a reported undetermined always naming a blocking construct
+    // that this span is where it gets written down.
+    SpanScope Span("arithmetic-window", Found.Site);
+
     std::optional<SignedWindow> Derived;
     switch (Found.Site->getOpcode()) {
     case clang::BO_Add:
@@ -187,11 +198,17 @@ void checkArithmeticWindows(
 
     if (!Derived) {
       Report(Found.Site->getBeginLoc(),
-             "undetermined: arithmetic-window-precision-not-derived (the "
-             "mathematical result window overflows int64's own exact-"
-             "endpoint encoding)");
+             "undetermined: " +
+                 projectedSentence(declineSpan(
+                     Function->getASTContext(),
+                     "arithmetic-window-precision-not-derived", Found.Site,
+                     Found.Site,
+                     "the mathematical result window overflows int64's "
+                     "own exact-endpoint encoding")));
       continue;
     }
+
+    Span.answered(declared_judgment::windowSpelling(*Derived));
 
     // The mathematical (unbounded-precision) result window is the
     // determined fact this unit records — a distinct question from

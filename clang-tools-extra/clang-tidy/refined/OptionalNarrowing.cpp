@@ -3,6 +3,7 @@
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/DeclCXX.h"
+#include "clang/AST/DeclTemplate.h"
 #include "clang/AST/Expr.h"
 #include "clang/AST/ExprCXX.h"
 #include "clang/AST/RecursiveASTVisitor.h"
@@ -105,13 +106,26 @@ const clang::Expr *fullyPeeled(const clang::Expr *E) {
 
 /// Peels casts/parens down to a DeclRefExpr naming a local/parameter
 /// ValueDecl of std::optional<T> type, or nullptr.
+///
+/// The type is read through any REFERENCE and cv-qualification: a
+/// range-for loop variable bound as `const auto& o` has type
+/// `const std::optional<int32_t>&`, and getAsCXXRecordDecl() on a
+/// reference type answers nullptr — so every read of such a name
+/// answered "not an optional at all" and fell to this unit's aliasing
+/// decline. That is A5.xfer.filter's whole loop body.
 const clang::ValueDecl *optionalVar(const clang::Expr *E) {
   E = fullyPeeled(E);
   const auto *Ref = clang::dyn_cast<clang::DeclRefExpr>(E);
   if (!Ref)
     return nullptr;
   const auto *Var = clang::dyn_cast<clang::ValueDecl>(Ref->getDecl());
-  if (!Var || !isOptionalRecord(Var->getType()->getAsCXXRecordDecl()))
+  if (!Var)
+    return nullptr;
+  const clang::CXXRecordDecl *Record = Var->getType()
+                                           .getCanonicalType()
+                                           .getNonReferenceType()
+                                           ->getAsCXXRecordDecl();
+  if (!isOptionalRecord(Record))
     return nullptr;
   return Var;
 }
@@ -259,6 +273,129 @@ OptionalState localVarOptionalStateAtUse(const clang::VarDecl &Var) {
   return stateOfInitializer(Var);
 }
 
+/// True when the type is a std::ranges::filter_view specialization —
+/// the type `values | std::views::filter(pred)` resolves to. Measured
+/// with `pnpm cpp:ast:dump` on e2e/membership/A5.xfer.filter: the local
+/// `filtered`'s canonical type is
+/// `std::ranges::filter_view<std::ranges::ref_view<...>, (lambda ...)>`.
+/// Read off the TYPE rather than by matching the pipe expression's own
+/// spelling, which arrives as a tower of __pipeable/__bind_back_t
+/// operator| and operator() calls no name match reads reliably.
+bool isFilterViewType(clang::QualType QT) {
+  const clang::CXXRecordDecl *Record =
+      QT.getCanonicalType().getNonReferenceType()->getAsCXXRecordDecl();
+  return Record && Record->getQualifiedNameAsString() ==
+                       "std::ranges::filter_view";
+}
+
+/// True when a filter_view's own predicate is a has_value() test on its
+/// single parameter. The predicate is the view's SECOND template
+/// argument — a closure type whose operator() body states the test.
+///
+/// The lambda in the corpus is GENERIC (`[](const auto& o) { return
+/// o.has_value(); }`), so the primary template's body holds a
+/// CXXDependentScopeMemberExpr rather than a resolved call — measured.
+/// Both spellings are read: a resolved CXXMemberCallExpr naming
+/// has_value/operator bool, and the dependent member access naming
+/// has_value.
+bool isHasValuePredicateBody(const clang::Stmt *Body) {
+  const clang::Stmt *Only = Body;
+  if (const auto *Compound = clang::dyn_cast<clang::CompoundStmt>(Body)) {
+    if (Compound->size() != 1)
+      return false;
+    Only = *Compound->body_begin();
+  }
+  const auto *Return = clang::dyn_cast<clang::ReturnStmt>(Only);
+  if (!Return || !Return->getRetValue())
+    return false;
+  const clang::Expr *Value = Return->getRetValue()->IgnoreParenImpCasts();
+  if (const auto *Call = clang::dyn_cast<clang::CXXMemberCallExpr>(Value)) {
+    const clang::CXXMethodDecl *Method = Call->getMethodDecl();
+    if (!Method)
+      return false;
+    if (simpleName(Method) == "has_value")
+      return true;
+    return clang::isa<clang::CXXConversionDecl>(Method) &&
+           Method->getReturnType()->isBooleanType();
+  }
+  // The generic-lambda pattern: `o.has_value()` before instantiation is
+  // a CallExpr over a CXXDependentScopeMemberExpr.
+  const clang::Expr *Callee = Value;
+  if (const auto *Call = clang::dyn_cast<clang::CallExpr>(Value))
+    Callee = Call->getCallee()->IgnoreParenImpCasts();
+  if (const auto *Dependent =
+          clang::dyn_cast<clang::CXXDependentScopeMemberExpr>(Callee))
+    return Dependent->getMember().getAsString() == "has_value";
+  return false;
+}
+
+/// True when the closure type Predicate names has a has_value() body.
+bool predicateIsHasValue(const clang::CXXRecordDecl *Predicate) {
+  if (!Predicate || !Predicate->isLambda())
+    return false;
+  // A generic lambda's operator() is a TEMPLATE; its templated decl
+  // holds the pattern body this reader matches. A plain lambda's
+  // operator() is an ordinary method.
+  if (const clang::CXXMethodDecl *Call = Predicate->getLambdaCallOperator())
+    if (Call->getBody() && isHasValuePredicateBody(Call->getBody()))
+      return true;
+  if (const clang::FunctionTemplateDecl *Template =
+          Predicate->getDependentLambdaCallOperator())
+    if (const clang::FunctionDecl *Pattern = Template->getTemplatedDecl())
+      if (Pattern->getBody() && isHasValuePredicateBody(Pattern->getBody()))
+        return true;
+  return false;
+}
+
+/// True when QT is a filter_view whose predicate is a has_value() test.
+bool isHasValueFilterViewType(clang::QualType QT) {
+  if (!isFilterViewType(QT))
+    return false;
+  const auto *Specialization =
+      clang::dyn_cast_or_null<clang::ClassTemplateSpecializationDecl>(
+          QT.getCanonicalType().getNonReferenceType()->getAsCXXRecordDecl());
+  if (!Specialization || Specialization->getTemplateArgs().size() < 2)
+    return false;
+  const clang::TemplateArgument &Predicate =
+      Specialization->getTemplateArgs()[1];
+  if (Predicate.getKind() != clang::TemplateArgument::Type)
+    return false;
+  return predicateIsHasValue(
+      Predicate.getAsType().getCanonicalType()->getAsCXXRecordDecl());
+}
+
+/// True when Var is a range-for loop variable whose range is a
+/// `views::filter(..., has_value)` view — every element such a view
+/// visits satisfies the predicate ([range.filter.view]: the filter
+/// view's begin() answers the first element for which the predicate
+/// holds, and its iterator's ++ advances to the next such element), so
+/// the loop variable contains a value at every use inside the loop
+/// body. The premise is the view's own, not a guard's.
+bool isFilteredPresentLoopVar(const clang::Stmt *Body,
+                              const clang::VarDecl *Var) {
+  if (!Body || !Var)
+    return false;
+  class Finder : public clang::RecursiveASTVisitor<Finder> {
+  public:
+    explicit Finder(const clang::VarDecl *Var) : Var(Var) {}
+    bool VisitCXXForRangeStmt(clang::CXXForRangeStmt *Loop) {
+      if (Loop->getLoopVariable() != Var || !Loop->getRangeInit())
+        return true;
+      // The range expression's own type is the view's type, whether the
+      // loop pipes inline or iterates a local the pipe initialized —
+      // one reading serves both.
+      if (isHasValueFilterViewType(Loop->getRangeInit()->getType()))
+        Filtered = true;
+      return true;
+    }
+    const clang::VarDecl *Var;
+    bool Filtered = false;
+  };
+  Finder Walk(Var);
+  Walk.TraverseStmt(const_cast<clang::Stmt *>(Body));
+  return Walk.Filtered;
+}
+
 /// True when Use's own BEGIN location falls within E's own
 /// [begin,end] location span — read by SOURCE LOCATION via SM rather
 /// than by AST tree containment (SourceRange::fullyContains), which
@@ -296,7 +433,19 @@ bool shortCircuitNonEmptyGuarded(const clang::Expr *Cond,
   const clang::Expr *Rhs = Bin->getRHS();
   const bool UseInRhs = locationWithin(Use, Rhs, SM);
   if (Bin->getOpcode() == clang::BO_LAnd && UseInRhs) {
-    if (isNonEmptyGuard(Lhs, Var))
+    // `&&` is LEFT-associative ([expr.log.and]), so a three-conjunct
+    // guard `opt.has_value() && *opt >= 0 && *opt <= 150` parses as
+    // `(opt.has_value() && *opt >= 0) && (*opt <= 150)`. For a use in
+    // the LAST conjunct, Lhs is itself a `&&` node, never the bare
+    // guard — isNonEmptyGuard alone reads false on it and the whole
+    // chain then answers unguarded, which is what put a refusal on
+    // every range-guarded read in A5.guard.eq/ne/truthy/band and the
+    // A5 sink rows. The gate the language actually provides is that
+    // EVERYTHING in Lhs held before Rhs was evaluated, so any conjunct
+    // ANYWHERE inside Lhs proving Var non-empty proves it here —
+    // exactly the reading isNonEmptyGuardOrConjunct already carries
+    // for the branch-body case.
+    if (isNonEmptyGuardOrConjunct(Lhs, Var))
       return true;
     return shortCircuitNonEmptyGuarded(Rhs, Use, Var, SM);
   }
@@ -575,8 +724,15 @@ void checkOptionalNarrowing(
 
     clang::SourceLocation Loc = Read->getBeginLoc();
     OptionalState State;
-    if (const auto *LocalVar = clang::dyn_cast<clang::VarDecl>(Var);
-        LocalVar && LocalVar->isLocalVarDecl()) {
+    if (const auto *LoopVar = clang::dyn_cast<clang::VarDecl>(Var);
+        LoopVar && isFilteredPresentLoopVar(Body, LoopVar)) {
+      // The view's own premise, not a guard's: every element a
+      // `views::filter(..., has_value)` view visits satisfies the
+      // predicate ([range.filter.view]), so this loop variable contains
+      // a value at every use inside the body.
+      State = OptionalState::NonEmpty;
+    } else if (const auto *LocalVar = clang::dyn_cast<clang::VarDecl>(Var);
+               LocalVar && LocalVar->isLocalVarDecl()) {
       State = localVarOptionalStateAtUse(*LocalVar);
     } else {
       // A ParmVarDecl has no declaration-site initializer this unit
@@ -596,6 +752,18 @@ void checkOptionalNarrowing(
     // nullopt on this arm") — independent of whatever straight-line
     // State otherwise derived.
     if (hasDominatingEmptyBranchGuard(Body, Read, Var)) {
+      // An absence arm nested INSIDE a guard that already proved
+      // presence is unreachable: `if (opt.has_value()) { if (!opt) {
+      // ... } }` states two contradictory things about the same
+      // optional, and [optional.observe] (utilities.tex line 4498-4499)
+      // makes has_value() exact, so the inner arm runs for no value at
+      // all. No value reaches this read, so no membership claim is owed
+      // here — the one error the defect earns sits at the dead
+      // condition, which DeadGuard.cpp already reports. Reporting here
+      // too would put a second error on the same defect, at a position
+      // the row does not designate.
+      if (hasDominatingNonEmptyGuard(Body, Read, Var, SM))
+        continue;
       Report(Loc, "uninitialized-read: " + Name +
                       " is nullopt on this arm; dereferencing it is "
                       "refused");

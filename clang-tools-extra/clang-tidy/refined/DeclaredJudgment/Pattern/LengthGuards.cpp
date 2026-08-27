@@ -8,7 +8,9 @@
 #include "llvm/Support/Casting.h"
 #include <algorithm>
 #include <functional>
+#include <map>
 #include <optional>
+#include <utility>
 #include <string>
 #include <vector>
 
@@ -50,6 +52,23 @@ std::optional<BinaryComparison> readBinaryComparison(const clang::Expr *E) {
     }
     return BinaryComparison{Kind, Op->getArg(0), Op->getArg(1)};
   }
+  // A C++20 REWRITTEN comparison — clang builds one whenever the
+  // written operator is synthesized from another ([over.match.oper]:
+  // an `==` candidate rewritten with reversed arguments, or a
+  // relational rewritten through `<=>`). `s == "US"` on a std::string
+  // takes this spelling when the chosen candidate is the reversed one,
+  // and CXXRewrittenBinaryOperator is neither a BinaryOperator nor a
+  // CXXOperatorCallExpr, so every reader above looked straight past it
+  // and a fully-guarded string read as unguarded.
+  //
+  // getLHS()/getRHS() give the operands as WRITTEN, and
+  // getOperator() the operator as written — which is what a guard
+  // reader wants, since the rewrite is a lookup detail and does not
+  // change what the condition states.
+  if (const auto *Rewritten =
+          clang::dyn_cast<clang::CXXRewrittenBinaryOperator>(E))
+    return BinaryComparison{Rewritten->getOperator(), Rewritten->getLHS(),
+                            Rewritten->getRHS()};
   return std::nullopt;
 }
 
@@ -278,7 +297,150 @@ findNotEndGuardLiterals(const clang::Expr *Cond, const clang::ValueDecl *Str) {
   return std::nullopt;
 }
 
+/// The index a `Str[N]` subscript names, when the receiver is Str and
+/// the index is a written integer literal. `std::string::operator[]`
+/// is an overloaded member, so the subscript arrives as a
+/// CXXOperatorCallExpr with OO_Subscript: arg 0 is the receiver, arg 1
+/// the index ([string.access] gives operator[] its own
+/// `reference operator[](size_type pos)` signature). Measured with
+/// `pnpm cpp:ast:dump` on e2e/membership/A5.seed.boundary's own
+/// getenv_inside: `text[0]` is exactly this node, with the index an
+/// IntegerLiteral under an IntegralCast to size_type.
+std::optional<int64_t> subscriptIndexOn(const clang::Expr *E,
+                                        const clang::ValueDecl *Str) {
+  const auto *Call =
+      clang::dyn_cast<clang::CXXOperatorCallExpr>(E->IgnoreParenImpCasts());
+  if (!Call || Call->getOperator() != clang::OO_Subscript ||
+      Call->getNumArgs() != 2)
+    return std::nullopt;
+  const auto *ReceiverRef =
+      clang::dyn_cast<clang::DeclRefExpr>(Call->getArg(0)->IgnoreParenCasts());
+  if (!ReceiverRef || ReceiverRef->getDecl() != Str)
+    return std::nullopt;
+  return integerLiteralValue(Call->getArg(1)->IgnoreParenImpCasts());
+}
+
+/// The byte value a character bound names — `'A'` is a CharacterLiteral
+/// (measured: value 65, under an IntegralCast to int), and a plain
+/// integer literal names the same byte directly.
+std::optional<int64_t> characterBoundValue(const clang::Expr *E) {
+  E = E->IgnoreParenImpCasts();
+  if (const auto *CharLit = clang::dyn_cast<clang::CharacterLiteral>(E))
+    return static_cast<int64_t>(CharLit->getValue());
+  return integerLiteralValue(E);
+}
+
+/// Applies one `Str[N] <op> 'c'` leaf to the per-index byte window map.
+/// Both operand orders are read, with the comparison flipped when the
+/// subscript sits on the right, exactly as applySizeComparisonBound
+/// flips its own size comparison.
+bool applyCharacterComparisonBound(
+    const clang::Expr *Cond, const clang::ValueDecl *Str,
+    std::map<int64_t, std::pair<int64_t, int64_t>> &ByIndex) {
+  std::optional<BinaryComparison> Cmp = readBinaryComparison(Cond);
+  if (!Cmp)
+    return false;
+  std::optional<int64_t> Index = subscriptIndexOn(Cmp->Lhs, Str);
+  std::optional<int64_t> Bound;
+  bool SubscriptOnLeft = false;
+  if (Index) {
+    Bound = characterBoundValue(Cmp->Rhs);
+    SubscriptOnLeft = true;
+  } else {
+    Index = subscriptIndexOn(Cmp->Rhs, Str);
+    if (Index)
+      Bound = characterBoundValue(Cmp->Lhs);
+  }
+  if (!Index || !Bound || *Index < 0 || *Bound < 0 || *Bound > 255)
+    return false;
+
+  clang::BinaryOperatorKind Op = Cmp->Op;
+  if (!SubscriptOnLeft) {
+    switch (Op) {
+    case clang::BO_LT: Op = clang::BO_GT; break;
+    case clang::BO_GT: Op = clang::BO_LT; break;
+    case clang::BO_LE: Op = clang::BO_GE; break;
+    case clang::BO_GE: Op = clang::BO_LE; break;
+    default: break;
+    }
+  }
+
+  auto It = ByIndex.find(*Index);
+  if (It == ByIndex.end())
+    It = ByIndex.emplace(*Index, std::make_pair<int64_t, int64_t>(0, 255)).first;
+  int64_t &CharLo = It->second.first;
+  int64_t &CharHi = It->second.second;
+  switch (Op) {
+  case clang::BO_GE: CharLo = std::max(CharLo, *Bound); return true;
+  case clang::BO_GT: CharLo = std::max(CharLo, *Bound + 1); return true;
+  case clang::BO_LE: CharHi = std::min(CharHi, *Bound); return true;
+  case clang::BO_LT: CharHi = std::min(CharHi, *Bound - 1); return true;
+  case clang::BO_EQ:
+    CharLo = std::max(CharLo, *Bound);
+    CharHi = std::min(CharHi, *Bound);
+    return true;
+  default:
+    return false;
+  }
+}
+
+/// One regex atom for a byte window — a single literal character when
+/// the window pins one byte, a bracket range otherwise. Characters the
+/// regex grammar gives their own meaning are escaped.
+std::string byteWindowAtom(int64_t Lo, int64_t Hi) {
+  auto Escaped = [](int64_t Byte) {
+    std::string Atom(1, static_cast<char>(Byte));
+    if (llvm::StringRef("\\^$.|?*+()[]{}-").contains(static_cast<char>(Byte)))
+      return "\\" + Atom;
+    return Atom;
+  };
+  if (Lo == Hi)
+    return Escaped(Lo);
+  return "[" + Escaped(Lo) + "-" + Escaped(Hi) + "]";
+}
+
 } // namespace
+
+std::optional<std::string>
+characterClassGuardGrammar(const clang::ValueDecl *Str,
+                           const std::vector<GuardFact> &Conditions,
+                           int64_t Length) {
+  if (Length <= 0)
+    return std::nullopt;
+
+  std::map<int64_t, std::pair<int64_t, int64_t>> ByIndex;
+  std::function<void(const clang::Expr *, bool)> Walk =
+      [&](const clang::Expr *Cond, bool Truth) {
+        std::optional<BinaryComparison> Cmp = readBinaryComparison(Cond);
+        if (Truth && Cmp && Cmp->Op == clang::BO_LAnd) {
+          Walk(Cmp->Lhs, true);
+          Walk(Cmp->Rhs, true);
+          return;
+        }
+        if (Truth)
+          applyCharacterComparisonBound(Cond, Str, ByIndex);
+      };
+  for (const GuardFact &Fact : Conditions)
+    Walk(Fact.Cond, Fact.Truth);
+
+  // Every position of the pinned length must have been narrowed, and
+  // every window must be non-empty. A position the guards said nothing
+  // about is any byte at all — that is this unit having read nothing at
+  // that position, not a fact derived about it, so the whole grammar is
+  // withheld rather than padded with a `.` that would let the judge
+  // refute a value it never determined.
+  std::string Grammar = "^";
+  for (int64_t I = 0; I < Length; ++I) {
+    auto It = ByIndex.find(I);
+    if (It == ByIndex.end())
+      return std::nullopt;
+    if (It->second.first > It->second.second)
+      return std::nullopt;
+    Grammar += byteWindowAtom(It->second.first, It->second.second);
+  }
+  Grammar += "$";
+  return Grammar;
+}
 
 void narrowLengthByConditions(const clang::ValueDecl *Str,
                               const std::vector<GuardFact> &Conditions,

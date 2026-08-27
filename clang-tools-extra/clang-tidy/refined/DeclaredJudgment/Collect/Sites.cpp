@@ -2,7 +2,9 @@
 #include "DeclaredJudgment/Collect/Absence.h"
 #include "DeclaredJudgment/Collect/DeadGuard.h"
 #include "DeclaredJudgment/Diagnose.h"
+#include "DeclaredJudgment/FlowFacts/OptionalDeref.h"
 #include "DeclaredJudgment/FlowFacts/SwitchArms.h"
+#include "NullDereference/Guards.h"
 #include "DeclaredRefinement.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/DeclCXX.h"
@@ -10,6 +12,8 @@
 #include "clang/AST/ExprCXX.h"
 #include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/AST/Stmt.h"
+#include "clang/AST/StmtCXX.h"
+#include "clang/Basic/SourceManager.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Casting.h"
 #include <algorithm>
@@ -28,6 +32,50 @@ class ConstructionCollector
 public:
   ConstructionCollector(clang::ASTContext &Context, KernelSeam *Seam)
       : Context(Context), Seam(Seam) {}
+
+  // A loop body's own presence premises can be the LOOP's, not a
+  // guard's — a `views::filter(..., has_value)` range-for's own element
+  // is proven present by [range.filter.view], a fact OptionalNarrowing
+  // .cpp's isFilteredPresentLoopVar reads and this collector does not.
+  // The presence-gated site suppression below (visitTarget's optional/
+  // iterator arms) answers only from ActiveConditions, so it stays OFF
+  // inside any loop rather than risk dropping a site a loop-only
+  // premise still proves — the ten rows this gate exists for
+  // (A5.guard.eq et al.) are all straight-line/if-shaped and unaffected.
+  bool TraverseCXXForRangeStmt(clang::CXXForRangeStmt *Loop) {
+    ++LoopDepth;
+    bool Continue = clang::RecursiveASTVisitor<
+        ConstructionCollector>::TraverseCXXForRangeStmt(Loop);
+    --LoopDepth;
+    return Continue;
+  }
+
+  bool TraverseForStmt(clang::ForStmt *Loop) {
+    ++LoopDepth;
+    bool Continue =
+        clang::RecursiveASTVisitor<ConstructionCollector>::TraverseForStmt(
+            Loop);
+    --LoopDepth;
+    return Continue;
+  }
+
+  bool TraverseWhileStmt(clang::WhileStmt *Loop) {
+    ++LoopDepth;
+    bool Continue =
+        clang::RecursiveASTVisitor<ConstructionCollector>::TraverseWhileStmt(
+            Loop);
+    --LoopDepth;
+    return Continue;
+  }
+
+  bool TraverseDoStmt(clang::DoStmt *Loop) {
+    ++LoopDepth;
+    bool Continue =
+        clang::RecursiveASTVisitor<ConstructionCollector>::TraverseDoStmt(
+            Loop);
+    --LoopDepth;
+    return Continue;
+  }
 
   bool TraverseIfStmt(clang::IfStmt *If) {
     if (If->getCond() && If->getThen()) {
@@ -227,20 +275,48 @@ public:
   }
 
   bool TraverseFunctionDecl(clang::FunctionDecl *Function) {
-    const clang::CompoundStmt *Saved = CurrentBody;
-    std::optional<clang::QualType> SavedReturn = CurrentReturnType;
-    std::string SavedName = CurrentReturnName;
-    CurrentBody = Function->hasBody()
-                      ? clang::dyn_cast<clang::CompoundStmt>(Function->getBody())
-                      : nullptr;
-    enterReturnType(Function->getReturnType());
-    bool Continue =
-        clang::RecursiveASTVisitor<ConstructionCollector>::TraverseFunctionDecl(
-            Function);
-    CurrentBody = Saved;
-    CurrentReturnType = SavedReturn;
-    CurrentReturnName = SavedName;
-    return Continue;
+    return traverseInsideFunction(Function, [&] {
+      return clang::RecursiveASTVisitor<
+          ConstructionCollector>::TraverseFunctionDecl(Function);
+    });
+  }
+
+  // RecursiveASTVisitor reaches a MEMBER function through
+  // TraverseCXXMethodDecl (and the constructor/destructor/conversion
+  // twins), each of which calls TraverseFunctionHelper directly — none
+  // of them routes through TraverseFunctionDecl. So the body binding
+  // above never ran inside a method: every site in a method body was
+  // collected with Body == nullptr, and the numeric judgment's
+  // "a single windowed local" arm keys on Site.Body, so a flowing local
+  // in a method reported "flowing-value-shape-not-read" and the transfer
+  // ladder's own local arm (which keys on Site.Body too) declined with
+  // no reader beneath it. Each member kind gets the same binding.
+  bool TraverseCXXMethodDecl(clang::CXXMethodDecl *Method) {
+    return traverseInsideFunction(Method, [&] {
+      return clang::RecursiveASTVisitor<
+          ConstructionCollector>::TraverseCXXMethodDecl(Method);
+    });
+  }
+
+  bool TraverseCXXConstructorDecl(clang::CXXConstructorDecl *Constructor) {
+    return traverseInsideFunction(Constructor, [&] {
+      return clang::RecursiveASTVisitor<
+          ConstructionCollector>::TraverseCXXConstructorDecl(Constructor);
+    });
+  }
+
+  bool TraverseCXXDestructorDecl(clang::CXXDestructorDecl *Destructor) {
+    return traverseInsideFunction(Destructor, [&] {
+      return clang::RecursiveASTVisitor<
+          ConstructionCollector>::TraverseCXXDestructorDecl(Destructor);
+    });
+  }
+
+  bool TraverseCXXConversionDecl(clang::CXXConversionDecl *Conversion) {
+    return traverseInsideFunction(Conversion, [&] {
+      return clang::RecursiveASTVisitor<
+          ConstructionCollector>::TraverseCXXConversionDecl(Conversion);
+    });
   }
 
   bool TraverseLambdaExpr(clang::LambdaExpr *Lambda) {
@@ -269,6 +345,27 @@ public:
   std::vector<std::pair<clang::SourceLocation, std::string>> Declines;
 
 private:
+  /// Binds CurrentBody and the return type to Function for the duration
+  /// of Walk, then restores what was there. One body for every function
+  /// kind — a free function, a method, a constructor, a destructor, a
+  /// conversion operator — so a site inside any of them carries the
+  /// enclosing body the window readers need.
+  template <typename WalkFn>
+  bool traverseInsideFunction(clang::FunctionDecl *Function, WalkFn Walk) {
+    const clang::CompoundStmt *Saved = CurrentBody;
+    std::optional<clang::QualType> SavedReturn = CurrentReturnType;
+    std::string SavedName = CurrentReturnName;
+    CurrentBody = Function->hasBody()
+                      ? clang::dyn_cast<clang::CompoundStmt>(Function->getBody())
+                      : nullptr;
+    enterReturnType(Function->getReturnType());
+    bool Continue = Walk();
+    CurrentBody = Saved;
+    CurrentReturnType = SavedReturn;
+    CurrentReturnName = SavedName;
+    return Continue;
+  }
+
   /// Records the return type a `return E;` inside this function
   /// initializes, and the name the diagnostic uses for it — the return
   /// type's own spelled alias ("TrueLiteral"), the same way a
@@ -292,6 +389,74 @@ private:
     if (DeclaredForAbsence && DeclaredForAbsence->Absent &&
         isExplicitAbsence(Init))
       return;
+
+    // The three presence-gated site suppressions below answer only from
+    // ActiveConditions (if-shaped guards); a loop's own premise (a
+    // `views::filter(..., has_value)` range-for's element, an
+    // iterator's own `!=`-bounded traversal) is a DIFFERENT, richer
+    // presence source neither reads, so they stay off inside any loop
+    // rather than risk dropping a site a loop-only premise still
+    // proves. The ten rows these gates exist for are all straight-line
+    // or if-shaped.
+    if (LoopDepth == 0) {
+      // `*opt` / `opt.value()` on a std::optional whose presence the
+      // enclosing conditions do NOT establish — either unknown (no
+      // guard at all) or provably ABSENT (a true `!opt`/
+      // `!opt.has_value()` fact): there is no contained object here to
+      // hold any set at all, so no membership claim is owed. The
+      // presence refusal OptionalNarrowing.cpp reports at this same
+      // read is the site's complete answer — collecting a numeric site
+      // here would judge a value that never flows, the same defect a
+      // dead guard's then-branch avoids by not being traversed at all.
+      if (optionalPresenceNotEstablished(optionalDerefTarget(Init),
+                                         ActiveConditions))
+        return;
+
+      // `opt->member` — the arrow twin of the deref case above, gated
+      // the same way and only for an actual std::optional receiver: a
+      // container iterator's `it->second` takes the not-end premise
+      // below instead ([optional.observe] again gives has_value() its
+      // exact truth).
+      if (OptionalArrowRead Arrow = optionalArrowTarget(Init);
+          Arrow.Opt && isOptionalRecordType(Arrow.Opt->getType()) &&
+          optionalPresenceNotEstablished(Arrow.Opt, ActiveConditions))
+        return;
+
+      // `*it` / `it->member` on a container iterator (a class receiver
+      // that is NOT std::optional) whose enclosing conditions do not
+      // establish it is off the end: [iterator.requirements.general]
+      // defines `*i` only for i != end, so an unproven iterator has no
+      // established element to judge either, the same gap the
+      // raw-deref arm above closes for std::optional.
+      // NullDereference/Guards.h owns the not-end premise (an `if (it
+      // != end)` guard; the loop-condition reading is unreachable here
+      // since LoopDepth == 0 means Init sits outside every loop);
+      // reused here rather than re-derived, matching the presence read
+      // NullDereference/Check.cpp performs at the SAME read for the
+      // uninitialized-read/end-iterator refusal.
+      if (CurrentBody) {
+        const clang::ValueDecl *Iterator = overloadedStarTarget(Init);
+        // `*opt` on a std::optional is NOT an iterator read: its presence
+        // premise is has_value(), already answered by the deref arm at the
+        // top of this block, and it has no `it != end` guard to find. The
+        // arrow arm above excludes std::optional the same way; without the
+        // same exclusion here every `*opt` site is dropped by the not-end
+        // reading, which no optional fixture can satisfy.
+        if (Iterator && isOptionalRecordType(Iterator->getType()))
+          Iterator = nullptr;
+        else if (!Iterator) {
+          if (OptionalArrowRead Arrow = optionalArrowTarget(Init);
+              Arrow.Opt && !isOptionalRecordType(Arrow.Opt->getType()))
+            Iterator = Arrow.Opt;
+        }
+        if (Iterator) {
+          clang::SourceManager &SM = Context.getSourceManager();
+          if (!null_dereference::hasDominatingIteratorNotEndGuard(
+                  CurrentBody, Init, Iterator, SM))
+            return;
+        }
+      }
+    }
 
     std::optional<DeclaredRefinement> Declared =
         readDeclaredValidator(Context, TargetType, Init->getSourceRange());
@@ -322,6 +487,7 @@ private:
   std::vector<const clang::SwitchStmt *> ActiveSwitches;
   std::vector<CaseArmContext> ActiveCaseArms;
   std::map<const clang::SwitchCase *, bool> ArmApplicability;
+  unsigned LoopDepth = 0;
 };
 
 } // namespace

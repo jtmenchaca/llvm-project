@@ -1,8 +1,11 @@
 #include "DeclaredJudgment/Numeric/FloatTransfer.h"
 #include "DeclaredJudgment/Diagnose.h"
 #include "DeclaredJudgment/FlowFacts/GuardNaming.h"
+#include "DeclaredJudgment/FlowFacts/ReadGuards.h"
+#include "DeclaredJudgment/FlowFacts/SequenceRead.h"
 #include "DeclaredJudgment/FlowFacts/SingleAssignment.h"
 #include "DeclaredJudgment/Numeric/Transfer.h"
+#include "DeclaredJudgment/Numeric/TransferArms.h"
 #include "DeclNames.h"
 #include "FloatPremise.h"
 #include "MathSuite.h"
@@ -18,6 +21,8 @@
 #include "llvm/Support/Casting.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <string>
@@ -403,6 +408,36 @@ FloatSet fullFloatSortSet() {
   return Set;
 }
 
+/// The set holding every value either operand set holds — the image of a
+/// `?:` whose result is one of its two arms ([expr.cond]) and nothing
+/// says which. The finite parts join by hull; the three non-finite
+/// members join by OR; and an EXACT member list survives only when BOTH
+/// sides carry one, since a hull joined with a member list no longer
+/// names its members.
+FloatSet unionFloatSets(const FloatSet &A, const FloatSet &B) {
+  FloatSet Out;
+  Out.PlusInfinity = A.PlusInfinity || B.PlusInfinity;
+  Out.MinusInfinity = A.MinusInfinity || B.MinusInfinity;
+  Out.NaN = A.NaN || B.NaN;
+  Out.HasFinite = A.HasFinite || B.HasFinite;
+  if (A.HasFinite && B.HasFinite) {
+    Out.Window = FloatWindow{std::min(A.Window.Lo, B.Window.Lo),
+                             std::max(A.Window.Hi, B.Window.Hi)};
+  } else if (A.HasFinite) {
+    Out.Window = A.Window;
+  } else if (B.HasFinite) {
+    Out.Window = B.Window;
+  }
+  if (A.HasFinite && B.HasFinite && A.Exact && B.Exact) {
+    std::vector<double> Members = *A.Exact;
+    Members.insert(Members.end(), B.Exact->begin(), B.Exact->end());
+    std::sort(Members.begin(), Members.end());
+    Members.erase(std::unique(Members.begin(), Members.end()), Members.end());
+    Out.Exact = std::move(Members);
+  }
+  return Out;
+}
+
 /// The two bounds a `std::uniform_real_distribution<double>` is
 /// constructed with, when both are compile-time-constant literals.
 /// [rand.dist.uni.real] pins the draw to [a, b).
@@ -527,6 +562,32 @@ public:
       }
     }
 
+    // `cond ? a : b` — [expr.cond] makes the result one of the two
+    // operands and says nothing further about which, so the value set is
+    // the UNION of the two arms' own sets. That holds however the
+    // condition is spelled, which is what lets `(it == v.end()) ? 1.0 :
+    // 0.0` answer {0.0, 1.0} without reading the comparison at all: both
+    // arms are literals, so the union is those two points exactly.
+    if (const auto *Ternary = clang::dyn_cast<clang::ConditionalOperator>(E)) {
+      std::optional<FloatSet> Then = read(Ternary->getTrueExpr(), Depth + 1);
+      std::optional<FloatSet> Else = read(Ternary->getFalseExpr(), Depth + 1);
+      if (Then && Else)
+        return unionFloatSets(*Then, *Else);
+      return std::nullopt;
+    }
+
+    // An ELEMENT READ over a float sequence — `v[0]` on a
+    // `std::vector<double>`. What one position holds is stated by the
+    // container's own braced construction and by whatever statement wrote
+    // it, exactly as it is on the integer axis; the integer axis's own
+    // reader carries a SignedWindow and so cannot answer a double, which
+    // is why this axis needs its own. Without it `std::vector<double> v{5.0,
+    // 9.0}; std::fill(v.begin(), v.end(), 0.0); v[0]` — a construction and
+    // a write that between them pin the value to exactly {0.0} — derived
+    // nothing at all.
+    if (std::optional<FloatSet> Element = readFloatElement(E, Depth))
+      return Element;
+
     if (const auto *Call = clang::dyn_cast<clang::CallExpr>(E))
       if (std::optional<FloatSet> Seeded = readCall(Call, Depth))
         return Seeded;
@@ -549,6 +610,243 @@ public:
   }
 
 private:
+  /// One ELEMENT READ over a float sequence — `v[K]`, `v.at(K)`,
+  /// `v.front()`, `v.back()` on a `std::vector<double>` or
+  /// `std::array<double, N>`.
+  ///
+  /// What that position holds is stated in two places, and this reads
+  /// them in the order a later fact wins over an earlier one:
+  ///
+  ///   - A whole-range `std::fill` before the read assigns its value "to
+  ///     every iterator in the range" ([alg.fill]), so afterwards EVERY
+  ///     position holds exactly that one value, whatever the construction
+  ///     had put there. Read first: a fill is the later fact.
+  ///   - Otherwise the container's own braced construction states each
+  ///     position ([dcl.init.list] initializes the elements in order), so
+  ///     a literal index names one element and any other index names the
+  ///     union of the ones it can reach.
+  ///
+  /// Declines — rather than falling back to the element type's own sort —
+  /// whenever anything else can have written the container before the
+  /// read, since the type's range is not a set the program proved and
+  /// refusing a value against it is a wrong answer.
+  std::optional<FloatSet> readFloatElement(const clang::Expr *E, int Depth) {
+    if (!Site.Body || !isBinaryFloatType(E->getType()))
+      return std::nullopt;
+    SequenceElementRead Read = sequenceElementTarget(E);
+    const clang::Expr *Receiver = nullptr;
+    std::optional<int64_t> Index;
+    if (Read.Container && !Read.Field) {
+      Index = Read.Index;
+    } else {
+      // `v.front()` / `v.back()` name a position without spelling an
+      // index; sequenceElementTarget reads only the spelled forms.
+      const auto *MemberCall =
+          clang::dyn_cast<clang::CXXMemberCallExpr>(E->IgnoreParenCasts());
+      if (!MemberCall || MemberCall->getNumArgs() != 0)
+        return std::nullopt;
+      const clang::CXXMethodDecl *Method = MemberCall->getMethodDecl();
+      llvm::StringRef Name = Method ? simpleName(Method) : llvm::StringRef();
+      if (Name != "front" && Name != "back")
+        return std::nullopt;
+      Receiver = MemberCall->getImplicitObjectArgument();
+    }
+
+    const clang::VarDecl *Container = nullptr;
+    if (Read.Container)
+      Container = clang::dyn_cast<clang::VarDecl>(Read.Container);
+    else if (Receiver)
+      if (const auto *Ref = clang::dyn_cast<clang::DeclRefExpr>(
+              Receiver->IgnoreParenImpCasts()))
+        Container = clang::dyn_cast<clang::VarDecl>(Ref->getDecl());
+    if (!Container || !Container->isLocalVarDecl() || !Container->hasInit())
+      return std::nullopt;
+
+    const clang::SourceManager &SM =
+        Container->getASTContext().getSourceManager();
+    const clang::SourceLocation UseLoc = E->getBeginLoc();
+
+    // A whole-range fill states every position outright ([alg.fill]), and
+    // it is the later fact, so it answers ahead of the construction.
+    if (const clang::Expr *Filled =
+            wholeRangeFillValue(*Container, UseLoc, SM)) {
+      if (std::optional<FloatSet> Value =
+              read(Filled->IgnoreParenImpCasts(), Depth + 1))
+        return Value;
+      return std::nullopt;
+    }
+
+    // No fill: the construction is the only statement about the contents,
+    // and only while nothing has written the container since.
+    if (sequenceWrittenBefore(*Site.Body, *Container, UseLoc, SM))
+      return std::nullopt;
+    const clang::InitListExpr *List =
+        sequenceBracedElements(Container->getInit());
+    if (!List || List->getNumInits() == 0)
+      return std::nullopt;
+    const int64_t Length = static_cast<int64_t>(List->getNumInits());
+
+    // Which positions the read can name. A spelled literal index names
+    // one; front() and back() name the ends.
+    int64_t At = 0;
+    if (Index) {
+      if (*Index < 0 || *Index >= Length)
+        return std::nullopt;
+      At = *Index;
+    } else {
+      const auto *MemberCall =
+          clang::dyn_cast<clang::CXXMemberCallExpr>(E->IgnoreParenCasts());
+      const clang::CXXMethodDecl *Method = MemberCall->getMethodDecl();
+      At = simpleName(Method) == "front" ? 0 : Length - 1;
+    }
+    return read(List->getInit(static_cast<unsigned>(At))->IgnoreParenImpCasts(),
+                Depth + 1);
+  }
+
+  /// The VALUE a whole-range `std::fill` (or `std::ranges::fill`) before
+  /// UseLoc assigned to every position of Container, or nullptr when
+  /// there is no such fill or when a later statement disturbed what it
+  /// left. [alg.fill] states the effect as assigning that value through
+  /// every iterator in the range.
+  const clang::Expr *wholeRangeFillValue(const clang::VarDecl &Container,
+                                         clang::SourceLocation UseLoc,
+                                         const clang::SourceManager &SM) {
+    const clang::CallExpr *LastFill = nullptr;
+    clang::SourceLocation LastLoc;
+    std::function<void(const clang::Stmt *)> walk =
+        [&](const clang::Stmt *S) {
+          if (!S)
+            return;
+          if (UseLoc.isValid() && S->getBeginLoc().isValid() &&
+              SM.isBeforeInTranslationUnit(UseLoc, S->getBeginLoc()))
+            return;
+          if (const auto *Call = clang::dyn_cast<clang::CallExpr>(S)) {
+            if (algorithmCalleeName(Call) == "fill") {
+              const unsigned Args = algorithmArgCount(Call);
+              bool WholeRange = false;
+              auto endpoint = [&](const clang::Expr *Arg,
+                                  llvm::StringRef Wanted) {
+                const auto *Member = Arg ? clang::dyn_cast<clang::CXXMemberCallExpr>(
+                                               Arg->IgnoreParenImpCasts())
+                                         : nullptr;
+                if (!Member || Member->getNumArgs() != 0)
+                  return false;
+                const clang::CXXMethodDecl *M = Member->getMethodDecl();
+                if (!M || simpleName(M) != Wanted)
+                  return false;
+                const auto *Ref = clang::dyn_cast<clang::DeclRefExpr>(
+                    Member->getImplicitObjectArgument()->IgnoreParenImpCasts());
+                return Ref && Ref->getDecl() == &Container;
+              };
+              if (Args == 3) {
+                WholeRange = endpoint(algorithmArg(Call, 0), "begin") &&
+                             endpoint(algorithmArg(Call, 1), "end");
+              } else if (Args == 2) {
+                const clang::Expr *Range = algorithmArg(Call, 0);
+                const auto *Ref =
+                    Range ? clang::dyn_cast<clang::DeclRefExpr>(
+                                Range->IgnoreParenImpCasts())
+                          : nullptr;
+                WholeRange = Ref && Ref->getDecl() == &Container;
+              }
+              if (WholeRange &&
+                  (!LastLoc.isValid() ||
+                   SM.isBeforeInTranslationUnit(LastLoc, Call->getBeginLoc()))) {
+                LastFill = Call;
+                LastLoc = Call->getBeginLoc();
+              }
+            }
+          }
+          for (const clang::Stmt *Child : S->children())
+            walk(Child);
+        };
+    walk(Site.Body);
+    if (!LastFill)
+      return nullptr;
+    // Anything writing the container AFTER the fill takes the contents
+    // away again. A permutation is exempt: reordering a range whose every
+    // element is one value leaves that same value everywhere.
+    bool Disturbed = false;
+    std::function<void(const clang::Stmt *)> scan = [&](const clang::Stmt *S) {
+      if (!S || Disturbed)
+        return;
+      if (UseLoc.isValid() && S->getBeginLoc().isValid() &&
+          SM.isBeforeInTranslationUnit(UseLoc, S->getBeginLoc()))
+        return;
+      if (S != LastFill && S->getBeginLoc().isValid() && LastLoc.isValid() &&
+          SM.isBeforeInTranslationUnit(LastLoc, S->getBeginLoc())) {
+        auto names = [&](const clang::Expr *X) {
+          const auto *Ref =
+              clang::dyn_cast<clang::DeclRefExpr>(X->IgnoreParenImpCasts());
+          return Ref && Ref->getDecl() == &Container;
+        };
+        if (const auto *Call = clang::dyn_cast<clang::CallExpr>(S)) {
+          const llvm::StringRef Algorithm = algorithmCalleeName(Call);
+          // A bare `v[i]` READ leaves the fill exactly as it stands.
+          // [sequence.reqmts] gives `operator[](n)` a reference to the
+          // n-th element, and taking that reference stores nothing — but
+          // the read is spelled as a CXXOperatorCallExpr, which IS-A
+          // CallExpr, so without this test the very read being derived
+          // named the container here and disqualified its own fill:
+          // `std::fill(v.begin(), v.end(), 0.0); double element = v[0];`
+          // lost the {0.0} [alg.fill] states. The WRITE spelling is an
+          // assignment over that subscript, read by the arm below.
+          const auto *AsOperator =
+              clang::dyn_cast<clang::CXXOperatorCallExpr>(Call);
+          const bool SubscriptRead =
+              AsOperator && AsOperator->getOperator() == clang::OO_Subscript &&
+              AsOperator->getNumArgs() == 2;
+          if (!SubscriptRead && !isReadOnlyAlgorithm(Algorithm) &&
+              !isPermutingAlgorithm(Algorithm)) {
+            for (const clang::Expr *Arg : Call->arguments()) {
+              const clang::Expr *Peeled = Arg->IgnoreParenImpCasts();
+              if (names(Peeled))
+                Disturbed = true;
+              if (const auto *Iter =
+                      clang::dyn_cast<clang::CXXMemberCallExpr>(Peeled))
+                if (names(Iter->getImplicitObjectArgument()))
+                  Disturbed = true;
+            }
+          }
+          // A class-typed element's `v[i] = x` is an `operator=` CALL
+          // whose first argument is the subscript — the BinaryOperator
+          // arm below never sees it, so it is counted here.
+          if (AsOperator && AsOperator->getOperator() == clang::OO_Equal &&
+              AsOperator->getNumArgs() == 2) {
+            if (const auto *Sub = clang::dyn_cast<clang::CXXOperatorCallExpr>(
+                    AsOperator->getArg(0)->IgnoreParenImpCasts());
+                Sub && Sub->getOperator() == clang::OO_Subscript &&
+                Sub->getNumArgs() == 2 && names(Sub->getArg(0)))
+              Disturbed = true;
+          }
+        }
+        if (const auto *Member = clang::dyn_cast<clang::CXXMemberCallExpr>(S)) {
+          const clang::CXXMethodDecl *M = Member->getMethodDecl();
+          if (M && names(Member->getImplicitObjectArgument()) &&
+              !isConstSequenceReader(simpleName(M)))
+            Disturbed = true;
+        }
+        if (const auto *Assign = clang::dyn_cast<clang::BinaryOperator>(S);
+            Assign && Assign->isAssignmentOp()) {
+          const clang::Expr *LHS = Assign->getLHS()->IgnoreParenImpCasts();
+          if (const auto *Sub =
+                  clang::dyn_cast<clang::CXXOperatorCallExpr>(LHS);
+              Sub && Sub->getOperator() == clang::OO_Subscript &&
+              Sub->getNumArgs() == 2 && names(Sub->getArg(0)))
+            Disturbed = true;
+        }
+      }
+      for (const clang::Stmt *Child : S->children())
+        scan(Child);
+    };
+    scan(Site.Body);
+    if (Disturbed)
+      return nullptr;
+    const clang::Expr *Value =
+        algorithmArg(LastFill, algorithmArgCount(LastFill) - 1);
+    return Value;
+  }
+
   std::optional<FloatSet> readLocal(const clang::VarDecl &Var, int Depth) {
     if (!Var.isLocalVarDecl() || !isBinaryFloatType(Var.getType()) ||
         !Var.hasInit() || !Site.Body)

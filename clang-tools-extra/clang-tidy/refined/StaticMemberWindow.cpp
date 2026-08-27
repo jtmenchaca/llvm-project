@@ -1,4 +1,6 @@
 #include "StaticMemberWindow.h"
+#include "DeclaredJudgment/Diagnose.h"
+#include "DerivationTrace.h"
 #include "RefinedWindows.h"
 #include "WindowNarrowing.h"
 #include "clang/AST/ASTContext.h"
@@ -61,6 +63,15 @@ void checkStaticMemberWindows(
   Collector.TraverseStmt(const_cast<clang::Stmt *>(Function->getBody()));
 
   for (const clang::DeclRefExpr *Ref : Collector.Refs) {
+    // The DISPATCH seam for this reader's own answer about Ref,
+    // mirroring ChronoInstant.cpp's checkChronoInstants: opened per
+    // reference rather than per function, since without a span open
+    // declineSpan writes onto no span at all — the Report below then
+    // reported an undetermined whose trace carried no declined span, a
+    // reported undetermined always naming a blocking construct that
+    // this span is where it gets written down.
+    SpanScope Span("static-member-window", Ref);
+
     const auto *Var = clang::cast<clang::VarDecl>(Ref->getDecl());
     clang::SourceLocation Loc = Ref->getLocation();
 
@@ -68,12 +79,18 @@ void checkStaticMemberWindows(
     std::optional<int64_t> Literal =
         Init ? integerLiteralValue(Init) : std::nullopt;
     if (!Literal) {
-      Report(Loc, "undetermined: static-member-initializer-not-derived "
-                  "(no integer-literal initializer was found for this "
-                  "member across its declaration/definition)");
+      Report(Loc,
+             "undetermined: " +
+                 projectedSentence(declineSpan(
+                     Context, "static-member-initializer-not-derived", Ref,
+                     Ref,
+                     "no integer-literal initializer was found for this "
+                     "member across its declaration/definition")));
       continue;
     }
 
+    Span.answered(declared_judgment::windowSpelling(
+        SignedWindow{*Literal, *Literal}));
     recordRefinedWindow(Ref->getSourceRange(), SignedWindow{*Literal, *Literal},
                         Var->getType().getAsString());
   }

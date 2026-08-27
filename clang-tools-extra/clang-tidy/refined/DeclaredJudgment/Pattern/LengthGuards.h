@@ -27,6 +27,26 @@ std::optional<std::string>
 regexMatchGuardGrammar(const clang::ValueDecl *Str,
                        const std::vector<GuardFact> &Conditions);
 
+/// The grammar a run of per-position character guards proves for a
+/// string whose length the same guards already pinned to exactly
+/// Length: `text.size() == 2 && text[0] >= 'A' && text[0] <= 'Z' &&
+/// text[1] >= 'A' && text[1] <= 'Z'` states, position by position, the
+/// byte window each character falls in ([string.access] gives
+/// `operator[](pos)` the character at that position), so the whole
+/// value's set is the concatenation of those windows — `^[A-Z][A-Z]$`.
+///
+/// Nothing unless EVERY position of the pinned length carries a
+/// narrowed, non-empty window. A position the guards left alone admits
+/// any byte, which is this unit having read nothing there rather than a
+/// fact derived about it; returning a `.` for it would hand the judge a
+/// set it never determined and let it refute a value wrongly (the same
+/// reasoning deriveStringImage's own "any string is not a fact" tail
+/// already carries).
+std::optional<std::string>
+characterClassGuardGrammar(const clang::ValueDecl *Str,
+                           const std::vector<GuardFact> &Conditions,
+                           int64_t Length);
+
 std::optional<std::string>
 startsWithGuardGrammar(const clang::ValueDecl *Str,
                        const std::vector<GuardFact> &Conditions);

@@ -1,4 +1,6 @@
 #include "Shifts.h"
+#include "DeclaredJudgment/Diagnose.h"
+#include "DerivationTrace.h"
 #include "IntegralCongruence.h"
 #include "RefinedWindows.h"
 #include "WindowNarrowing.h"
@@ -125,12 +127,25 @@ void checkShifts(
   Collector.TraverseStmt(Function->getBody());
 
   for (const ShiftSite &Found : Collector.Sites) {
+    // The DISPATCH seam for this reader's own answer about Found,
+    // mirroring ChronoInstant.cpp's checkChronoInstants: opened per
+    // shift site rather than per function, since without a span open
+    // declineSpan writes onto no span at all — the Report below then
+    // reported an undetermined whose trace carried no declined span, a
+    // reported undetermined always naming a blocking construct that
+    // this span is where it gets written down.
+    SpanScope Span("shift", Found.Site);
     clang::SourceLocation Loc = Found.Site->getBeginLoc();
 
     if (!Found.ConstantCount) {
-      Report(Loc, "undetermined: shift-count-not-constant (neither the "
-                  "[expr.shift] count-validity premise nor the result "
-                  "window can be read without a known shift count)");
+      Report(Loc,
+             "undetermined: " +
+                 projectedSentence(declineSpan(
+                     Function->getASTContext(), "shift-count-not-constant",
+                     Found.Site, Found.Site->getRHS(),
+                     "neither the [expr.shift] count-validity premise nor "
+                     "the result window can be read without a known "
+                     "shift count")));
       continue;
     }
     int64_t Count = *Found.ConstantCount;
@@ -156,6 +171,7 @@ void checkShifts(
           std::floor(static_cast<double>(Found.OperandLo) / Divisor));
       int64_t Hi = static_cast<int64_t>(
           std::floor(static_cast<double>(Found.OperandHi) / Divisor));
+      Span.answered(declared_judgment::windowSpelling(SignedWindow{Lo, Hi}));
       recordRefinedWindow(Found.Site->getSourceRange(), SignedWindow{Lo, Hi},
                           Found.Site->getType().getAsString());
       continue;
@@ -210,6 +226,7 @@ void checkShifts(
                   "ceiling)");
       continue;
     }
+    Span.answered(declared_judgment::windowSpelling(*Congruent));
     recordRefinedWindow(Found.Site->getSourceRange(), *Congruent,
                         Found.Site->getType().getAsString());
   }

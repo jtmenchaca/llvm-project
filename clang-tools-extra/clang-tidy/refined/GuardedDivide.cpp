@@ -1,4 +1,6 @@
 #include "GuardedDivide.h"
+#include "DeclaredJudgment/Diagnose.h"
+#include "DerivationTrace.h"
 #include "KernelSeam.h"
 #include "RefinedWindows.h"
 #include "WindowNarrowing.h"
@@ -216,6 +218,15 @@ void checkGuardedDivides(
   Collector.TraverseStmt(Function->getBody());
 
   for (const DivisionCollector::Found &Found : Collector.Divisions) {
+    // The DISPATCH seam for this reader's own answer about Found,
+    // mirroring ChronoInstant.cpp's checkChronoInstants: opened per
+    // division rather than per function, since without a span open
+    // declineSpan writes onto no span at all — the two
+    // division-by-a-window-admitting-zero Reports below then reported
+    // an undetermined whose trace carried no declined span, a reported
+    // undetermined always naming a blocking construct that this span
+    // is where it gets written down.
+    SpanScope Span("guarded-divide", Found.Division);
     clang::SourceLocation Loc = Found.Division->getBeginLoc();
     // A guard the division sits INSIDE narrows the divisor's window by
     // its own comparisons — `if (divisor >= 1 && divisor <= 100)` puts
@@ -232,8 +243,14 @@ void checkGuardedDivides(
     bool Guarded =
         hasDominatingZeroGuard(Body, Found.Division, Found.Divisor);
     if (!Guarded && !NarrowedByEnclosure) {
-      Report(Loc, "undetermined: division-by-a-window-admitting-zero (no "
-                  "dominating guard excludes 0 from the divisor's window)");
+      Report(Loc,
+             "undetermined: " +
+                 projectedSentence(declineSpan(
+                     Function->getASTContext(),
+                     "division-by-a-window-admitting-zero", Found.Division,
+                     Found.Division->getRHS(),
+                     "no dominating guard excludes 0 from the divisor's "
+                     "window")));
       continue;
     }
 
@@ -278,8 +295,14 @@ void checkGuardedDivides(
     // from the walk's point of view the definedness premise is still
     // open either way.
     if (Answer->find(R"("disjoint":true)") == std::string::npos) {
-      Report(Loc, "undetermined: division-by-a-window-admitting-zero (the "
-                  "kernel did not confirm the guarded window excludes 0)");
+      Report(Loc,
+             "undetermined: " +
+                 projectedSentence(declineSpan(
+                     Function->getASTContext(),
+                     "division-by-a-window-admitting-zero", Found.Division,
+                     Found.Division->getRHS(),
+                     "the kernel did not confirm the guarded window "
+                     "excludes 0")));
       continue;
     }
     // disjoint:true — the guard is confirmed to discharge the
@@ -293,6 +316,7 @@ void checkGuardedDivides(
     // interval, so it is not folded into this [Lo, Hi] record; the
     // store carries only what a plain window can say soundly.
     SignedWindow Determined = NarrowedByEnclosure ? Narrowed : Found.Window;
+    Span.answered(declared_judgment::windowSpelling(Determined));
     recordRefinedWindow(Found.Divisor->getSourceRange(), Determined,
                         Found.Divisor->getType().getAsString());
   }

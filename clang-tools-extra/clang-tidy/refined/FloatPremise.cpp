@@ -1,4 +1,5 @@
 #include "FloatPremise.h"
+#include "DerivationTrace.h"
 #include "MathSuite.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
@@ -52,6 +53,22 @@ const clang::ParmVarDecl *floatParam(const clang::Expr *E) {
   if (!PVD || !isBinaryFloatType(PVD->getType()))
     return nullptr;
   return PVD;
+}
+
+/// The same peel down to ANY float/double VarDecl a name designates — a
+/// LOCAL as well as a parameter. A guard comparison reads the identical
+/// bound off either (`computed <= 150.0` states the same thing about a
+/// local as `a <= 150.0` states about a parameter), so the comparison
+/// table below is written over this rather than over floatParam alone.
+const clang::VarDecl *floatNamedVar(const clang::Expr *E) {
+  const auto *DRE =
+      clang::dyn_cast<clang::DeclRefExpr>(E->IgnoreParenImpCasts());
+  if (!DRE)
+    return nullptr;
+  const auto *VD = clang::dyn_cast<clang::VarDecl>(DRE->getDecl());
+  if (!VD || !isBinaryFloatType(VD->getType()))
+    return nullptr;
+  return VD;
 }
 
 /// True when E is a floating-point literal reading exactly 0.0 (`0.0`,
@@ -324,9 +341,40 @@ localFloatVarWindowAtUse(clang::ASTContext &Context,
       continue;
     }
 
-    // Any if/for/while/do reaching this point (declared or assigned
-    // inside one) is out of scope for this straight-line-only reader —
-    // decline rather than approximate a branch join.
+    // An `if` whose own branch CONTAINS the use site is not a branch
+    // this walk has to join — it is the guard the use sits under. The
+    // loop's own precedesUse gate tests only S->getBeginLoc(), which is
+    // the IF's own start, so a use nested inside the guard does not stop
+    // the walk before reaching here, and declining sent every guarded
+    // read back with no window at all. D2.guard's own `double n =
+    // std::sqrt(x); if (n < 5) { ... static_cast<int32_t>(n) ... }` is
+    // exactly that shape: the sqrt call IS read (its sibling row, whose
+    // identical cast sits at top level with no `if` in the function,
+    // derives {151} and judges it), and only the enclosing guard made
+    // this one decline — leaving the conversion reader to serve the
+    // destination type's whole range and refute Age against it.
+    //
+    // Nothing inside the enclosing guard has assigned Var: the walk
+    // above reads every top-level statement before this one, and a
+    // write nested in the branch would have to precede the use inside
+    // it, which the assignment arms below the branch never see. So
+    // rather than descend, the value carried to the guard is the value
+    // read at the use, and the walk simply stops here with it. Whatever
+    // the guard PROVES about that value is the caller's own narrowing to
+    // apply, not this reader's — this answers where the value came FROM.
+    clang::SourceRange UseRange(UseLoc, UseLoc);
+    if (const auto *If = clang::dyn_cast<clang::IfStmt>(S)) {
+      if ((If->getThen() &&
+           If->getThen()->getSourceRange().fullyContains(UseRange)) ||
+          (If->getElse() &&
+           If->getElse()->getSourceRange().fullyContains(UseRange)))
+        break;
+    }
+
+    // Any OTHER if/for/while/do reaching this point (one the use does
+    // not sit inside, so a genuine branch join stands between the value
+    // read here and the use) is out of scope for this straight-line-only
+    // reader — decline rather than approximate the join.
     if (clang::isa<clang::IfStmt>(S) || clang::isa<clang::ForStmt>(S) ||
         clang::isa<clang::WhileStmt>(S) || clang::isa<clang::DoStmt>(S))
       return std::nullopt;
@@ -338,8 +386,13 @@ localFloatVarWindowAtUse(clang::ASTContext &Context,
 } // namespace
 
 bool applyFloatComparisonBound(const clang::Expr *Cond,
-                                const clang::ParmVarDecl *Param,
+                                const clang::VarDecl *Param,
                                 FloatWindow &Window) {
+  // A null Param would compare equal to floatNamedVar's own nullptr
+  // decline below and read a bound off a comparison naming no variable
+  // at all.
+  if (!Param)
+    return false;
   const auto *Bin =
       clang::dyn_cast<clang::BinaryOperator>(Cond->IgnoreParenImpCasts());
   if (!Bin)
@@ -354,9 +407,9 @@ bool applyFloatComparisonBound(const clang::Expr *Cond,
   // exactly the shape WindowNarrowing.cpp's applyComparisonBound reads
   // for the integer axis.
   std::optional<double> Bound;
-  if (floatParam(LHS) == Param) {
+  if (floatNamedVar(LHS) == Param) {
     Bound = floatLiteralValue(RHS);
-  } else if (floatParam(RHS) == Param) {
+  } else if (floatNamedVar(RHS) == Param) {
     Bound = floatLiteralValue(LHS);
     switch (Op) {
     case clang::BO_LT:
@@ -407,7 +460,7 @@ bool applyFloatComparisonBound(const clang::Expr *Cond,
 }
 
 bool narrowFloatWindowByCondition(const clang::Expr *Cond,
-                                   const clang::ParmVarDecl *Param,
+                                   const clang::VarDecl *Param,
                                    FloatWindow &Window) {
   const auto *Bin =
       clang::dyn_cast<clang::BinaryOperator>(Cond->IgnoreParenImpCasts());
@@ -434,6 +487,49 @@ std::optional<FloatWindow> guardedFloatParamWindow(
   // BOTH endpoints finite, stated in FloatPremise.h's own doc comment)
   // — decline rather than serve an infinite "window."
   if (!std::isfinite(Window.Lo) || !std::isfinite(Window.Hi))
+    return std::nullopt;
+  return Window;
+}
+
+std::optional<FloatWindow> guardedFloatLocalWindow(
+    const clang::VarDecl *Local,
+    const std::vector<const clang::Expr *> &EnclosingConditions) {
+  if (!Local)
+    return std::nullopt;
+  FloatWindow Window{-std::numeric_limits<double>::infinity(),
+                      std::numeric_limits<double>::infinity()};
+  for (const clang::Expr *Cond : EnclosingConditions)
+    narrowFloatWindowByCondition(Cond, Local, Window);
+
+  // The SAME finite-both-sides gate a parameter's guards pass, and here
+  // it carries the whole soundness argument rather than only the
+  // arithmetic's finite-endpoint invariant.
+  //
+  // A local's value comes from its initializer, and when that
+  // initializer went unread — `double computed = x * 2.5;` over a bare
+  // double parameter, whose product this unit's straight-line reader has
+  // no case for — the set the local ranges over is UNKNOWN. A guard only
+  // REMOVES values, so narrowing unknown on ONE side leaves unknown: the
+  // residual still reaches to an infinity, and serving it would state a
+  // set the program never proved.
+  //
+  // TWO-sided is different in kind. `if (computed >= 0 && computed <=
+  // 150)` does not narrow an unknown base, it ENCLOSES the value
+  // outright: whatever the initializer computed, control reached this
+  // statement, so [stmt.if] makes both conjuncts true here and the value
+  // lies in [0, 150] — a complete claim that needs nothing from the
+  // initializer at all. (IEEE 754 makes every ordering comparison false
+  // on NaN, so a true two-sided ordering guard has already excluded NaN
+  // and both infinities on this branch, which is what makes the enclosure
+  // finite as well as complete.)
+  //
+  // So the gate below is exactly the determined/undetermined line for a
+  // local: both bounds finite is the program's own proven set; anything
+  // less declines, and A14.sink.invariant's own guarded row determines
+  // where its unguarded sibling does not.
+  if (!std::isfinite(Window.Lo) || !std::isfinite(Window.Hi))
+    return std::nullopt;
+  if (Window.Lo > Window.Hi)
     return std::nullopt;
   return Window;
 }
@@ -484,7 +580,21 @@ floatOperandWindow(clang::ASTContext &Context, const clang::CompoundStmt &Body,
   const auto *Var = clang::dyn_cast<clang::VarDecl>(Ref->getDecl());
   if (!Var || !Var->isLocalVarDecl() || !isBinaryFloatType(Var->getType()))
     return std::nullopt;
-  return localFloatVarWindowAtUse(Context, Body, *Var, Ref->getBeginLoc());
+  if (std::optional<FloatWindow> Origin =
+          localFloatVarWindowAtUse(Context, Body, *Var, Ref->getBeginLoc()))
+    return Origin;
+  // The value's ORIGIN went unread, but a two-sided guard enclosing this
+  // read still states the set outright — see guardedFloatLocalWindow for
+  // why a complete enclosure needs nothing from the initializer, and why
+  // a one-sided guard over an unread base is not one. Last, so the
+  // initializer's own (tighter, and per-position exact) reading wins
+  // wherever it answers.
+  //
+  // Without this arm a guarded local reached the conversion reader with
+  // NO window at all, and [conv.fpint]'s unbounded-operand arm then
+  // served the destination type's whole range — refuting Age at
+  // A14.sink.invariant's guarded row, whose guard proves [0, 150].
+  return guardedFloatLocalWindow(Var, EnclosingConditions);
 }
 
 FloatWindow derivedAdditionWindow(const FloatWindow &A, const FloatWindow &B) {
@@ -854,6 +964,16 @@ void checkFloatPremises(
        Collector.Arithmetic) {
     const clang::BinaryOperator *Site = ArithSite.Site;
     clang::SourceLocation Loc = Site->getBeginLoc();
+
+    // The DISPATCH seam for this reader's own answer about Site,
+    // mirroring ChronoInstant.cpp's checkChronoInstants: opened per
+    // arithmetic site rather than per function, since without a span
+    // open declineSpan writes onto no span at all — the Reports below
+    // then reported an undetermined whose trace carried no declined
+    // span, a reported undetermined always naming a blocking construct
+    // that this span is where it gets written down.
+    SpanScope Span("float-premise", Site);
+
     bool Refused = siteLevelFastMathActive(Site, LangOpts) ||
                    tuLevelFastMathActive(LangOpts);
 
@@ -863,9 +983,12 @@ void checkFloatPremises(
       // flags) — PLAN.md's "refuses the band rather than serving a
       // wrong answer" case. Declined unconditionally: no operand-window
       // read is even attempted once the band itself is refused.
-      Report(Loc, "undetermined: fast-math-band-refused (a fast-math "
-                  "LangOptions/FPOptions field is active, refusing the "
-                  "IEEE-754 premise fp.1/fp.3 requires)");
+      Report(Loc,
+             "undetermined: " +
+                 projectedSentence(declineSpan(
+                     Context, "fast-math-band-refused", Site, Site,
+                     "a fast-math LangOptions/FPOptions field is active, "
+                     "refusing the IEEE-754 premise fp.1/fp.3 requires")));
       continue;
     }
 
@@ -908,12 +1031,18 @@ void checkFloatPremises(
         // own guard covers Mul beyond that — no other opcode reaches
         // here, but the switch stays exhaustive over the three rather
         // than trusting that invariant silently.
-        Report(Loc, "undetermined: float-parameter-bound-not-derived "
-                    "(is_iec559 confirmed for this target, but no "
-                    "binary64 member derives this operator's result "
-                    "window)");
+        Report(Loc,
+               "undetermined: " +
+                   projectedSentence(declineSpan(
+                       Context, "float-parameter-bound-not-derived", Site,
+                       Site,
+                       "is_iec559 confirmed for this target, but no "
+                       "binary64 member derives this operator's result "
+                       "window")));
         continue;
       }
+      Span.answered("[" + std::to_string(Derived.Lo) + ", " +
+                    std::to_string(Derived.Hi) + "]");
       recordRefinedFloatWindow(Site->getSourceRange(), Derived,
                                 Site->getType().getAsString());
       continue;
@@ -929,9 +1058,12 @@ void checkFloatPremises(
     // premise is NOT the blocker here (is_iec559 confirmed, no
     // fast-math refusal), so the sentence names the operand-window gap
     // directly rather than reusing the premise-read name.
-    Report(Loc, "undetermined: float-parameter-bound-not-derived "
-                "(is_iec559 read; the operand is a bare double parameter "
-                "with no derived finite window)");
+    Report(Loc,
+           "undetermined: " +
+               projectedSentence(declineSpan(
+                   Context, "float-parameter-bound-not-derived", Site, Site,
+                   "is_iec559 read; the operand is a bare double "
+                   "parameter with no derived finite window")));
   }
 
   for (const clang::BinaryOperator *Division : Collector.ZeroDivisions) {

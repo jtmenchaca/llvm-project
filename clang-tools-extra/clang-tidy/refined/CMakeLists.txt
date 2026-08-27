@@ -15,6 +15,8 @@ add_clang_library(clangTidyRefinedModule STATIC
   RefinedTidyModule.cpp
   RefinedWindows.cpp
   KernelSeam.cpp
+  # The one diagnostics carrier (packages/tests/DERIVATION-TRACE.md).
+  DerivationTrace.cpp
   WindowNarrowing/Bounds.cpp
   WindowNarrowing/Membership.cpp
   WindowNarrowing/Condition.cpp
@@ -78,6 +80,7 @@ add_clang_library(clangTidyRefinedModule STATIC
   IntegralCongruence.cpp
   # DeclaredJudgment/Check.cpp owns checkDeclaredJudgments.
   DeclaredJudgment/Check.cpp
+  DeclaredJudgment/ArrayLength.cpp
   DeclaredJudgment/Diagnose.cpp
   DeclaredJudgment/Collect/Absence.cpp
   DeclaredJudgment/Collect/DeadGuard.cpp
@@ -90,6 +93,10 @@ add_clang_library(clangTidyRefinedModule STATIC
   DeclaredJudgment/FlowFacts/RawPointerDeref.cpp
   DeclaredJudgment/FlowFacts/FunctionIdentity.cpp
   DeclaredJudgment/FlowFacts/ParamCompoundAssign.cpp
+  DeclaredJudgment/FlowFacts/ReadGuards.cpp
+  DeclaredJudgment/FlowFacts/SequenceRead.cpp
+  DeclaredJudgment/FlowFacts/MapRead.cpp
+  DeclaredJudgment/FlowFacts/DurationCount.cpp
   DeclaredJudgment/FlowFacts/FlowingWindow.cpp
   DeclaredJudgment/FlowFacts/LoopWindows.cpp
   DeclaredJudgment/SelfType.cpp
@@ -103,6 +110,7 @@ add_clang_library(clangTidyRefinedModule STATIC
   DeclaredJudgment/Numeric/TruncGuard.cpp
   DeclaredJudgment/Numeric/TransferCalls.cpp
   DeclaredJudgment/Numeric/TransferOps.cpp
+  DeclaredJudgment/Numeric/SequenceWrites.cpp
   DeclaredJudgment/Numeric/Transfer.cpp
   DeclaredJudgment/Numeric/Integer.cpp
   DeclaredJudgment/Pattern/StringImage.cpp

@@ -1,5 +1,6 @@
 #include "BinaryDataWindow.h"
 #include "DeclNames.h"
+#include "DerivationTrace.h"
 #include "RefinedWindows.h"
 #include "WindowNarrowing.h"
 #include "clang/AST/ASTContext.h"
@@ -263,6 +264,14 @@ private:
     if (It == Extents.end())
       return;
 
+    // Opened per subscript site, mirroring SignedOverflow.cpp's
+    // checkSignedOverflows: without a span open, declineSpan writes onto
+    // no span at all, so the Report calls below recorded an undetermined
+    // whose trace carried no declined span — a reported undetermined
+    // always has a blocking construct, and this span is where it is
+    // written down.
+    SpanScope Span("binary-data-window", Idx);
+
     const clang::ParmVarDecl *Index = signedParam(Idx);
     if (!Index) {
       // A literal index into a fixed extent is fully decidable, the
@@ -276,8 +285,11 @@ private:
           recordRefinedWindow(Range, ByteWindow, "std::byte");
         } else {
           Report(Loc,
-                 "undetermined: out-of-bounds-array-index (constant index "
-                 "is outside the array's constant extent)");
+                 "undetermined: " +
+                     projectedSentence(declineSpan(
+                         Context, "out-of-bounds-array-index", Idx, Idx,
+                         "a constant index that is outside the array's "
+                         "constant extent")));
         }
       }
       return;
@@ -296,8 +308,11 @@ private:
       recordRefinedWindow(Range, ByteWindow, "std::byte");
     } else {
       Report(Loc,
-             "undetermined: out-of-bounds-array-index (the index's window "
-             "is not a subset of the array's valid range)");
+             "undetermined: " +
+                 projectedSentence(declineSpan(
+                     Context, "out-of-bounds-array-index", Idx, Idx,
+                     "the index's window is not a subset of the array's "
+                     "valid range")));
     }
   }
 

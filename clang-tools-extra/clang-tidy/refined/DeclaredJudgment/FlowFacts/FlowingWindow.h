@@ -29,6 +29,16 @@ flowingWindow(clang::ASTContext &Context, const clang::Expr *Init,
               const std::vector<CaseArmContext> &EnclosingCaseArms,
               const clang::CompoundStmt *Body = nullptr);
 
+/// True when E reads a MEMBER whose declared type is an integer
+/// refinement — `p.a` or `p.a.value_` for `struct P { Age a; }`.
+///
+/// [class.mem] makes the member declaration the statement about what the
+/// object holds, so such a member carries its refinement's set on every
+/// well-formed object. flowingWindow answers that set; this predicate is
+/// what lets the judgment's own shape gate admit the read in the first
+/// place, the same way it admits a sequence element or a tuple slot.
+bool isRefinedMemberRead(clang::ASTContext &Context, const clang::Expr *E);
+
 /// A LOCAL's window at a use site, read from the guards enclosing that
 /// use. Seeds from the local's own declared type — a fixed-width signed
 /// integer local holds a value in that type's range wherever it was
@@ -52,11 +62,40 @@ flowingWindow(clang::ASTContext &Context, const clang::Expr *Init,
 /// parameter's window. Body/UseLoc scope the reassignment check that
 /// forgets a relation whose right-hand name was written between the
 /// guard and this use.
+///
+/// An enclosing switch ARM narrows the local the same way an enclosing
+/// `if` does, when the switch's own condition IS this local:
+/// [stmt.switch] transfers control to the label whose constant matches
+/// the promoted condition, so inside `case 175:` the scrutinee holds
+/// exactly 175. EnclosingCaseArms carries those arms; the parameter
+/// path above reads the identical facts for a parameter scrutinee.
 std::optional<SignedWindow>
 guardedLocalWindow(clang::ASTContext &Context, const clang::VarDecl &Var,
                    const std::vector<GuardFact> &EnclosingConditions,
+                   const std::vector<CaseArmContext> &EnclosingCaseArms,
                    const clang::CompoundStmt *Body,
                    clang::SourceLocation UseLoc);
+
+/// Window narrowed by every enclosing switch ARM whose scrutinee IS
+/// Var. [stmt.switch] transfers control to the label whose
+/// constant-expression equals the promoted condition, so inside a case
+/// arm the scrutinee holds one of exactly that arm's stacked label
+/// values, and the arm's labels are a FULLY KNOWN member list — Exact
+/// carries them.
+///
+/// This applies to a window from ANY derivation, not only the
+/// type-seeded one guardedLocalWindow builds. A local whose value a
+/// reader DID derive — `unsigned day = w.c_encoding();`, answered as
+/// the return type's own range — is narrowed by the arm exactly the
+/// same way, and the arm's fact is lost if the derived window reaches
+/// the sink unnarrowed: A6.guard.arm's own `case 6:` then judges the
+/// full unsigned range where the program proves {6}.
+///
+/// std::nullopt when an arm empties the window — an unreachable path,
+/// left to the caller to read as such.
+std::optional<SignedWindow>
+windowNarrowedByCaseArms(const SignedWindow &Window, const clang::VarDecl &Var,
+                         const std::vector<CaseArmContext> &EnclosingCaseArms);
 
 } // namespace declared_judgment
 } // namespace clang::tidy::refined

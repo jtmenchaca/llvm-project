@@ -153,6 +153,61 @@ bool hasDominatingIteratorLoopGuard(const clang::CompoundStmt &Body,
                                     const clang::Expr *Use,
                                     const clang::ValueDecl *IteratorVar);
 
+/// True when Use sits under an `if (it != <end>)` guard for IteratorVar
+/// — in that if's THEN-branch (the guard bare, or one leaf of its own
+/// `&&` chain), or inside the CONDITION itself after a leaf that states
+/// the fact ([expr.log.and]'s own short-circuit). The if-shaped mirror
+/// of hasDominatingIteratorLoopGuard, whose for/while reading misses
+/// the `if (it != m.end() && it->second >= 0 && ...) { ... }` spelling
+/// a single lookup takes — the same not-end premise
+/// ([iterator.requirements.general]: *i is defined for every iterator i
+/// with i != end), reached through an if rather than a loop.
+bool hasDominatingIteratorNotEndGuard(const clang::Stmt *Node,
+                                      const clang::Expr *Use,
+                                      const clang::ValueDecl *IteratorVar,
+                                      clang::SourceManager &SM);
+
+/// True when an EARLY EXIT before Use proves IteratorVar is not the end
+/// — `if (it == m.end()) { throw ...; }` (or `{ return ...; }`) written
+/// as a statement of Body before the read.
+///
+/// The two guards above read the fact from a condition the use sits
+/// UNDER. This reads it from a condition the use sits AFTER: the
+/// then-branch hands control out of the body ([except.throw] transfers
+/// to a handler, [stmt.return] leaves the function), so every statement
+/// following the `if` is reached only when the comparison was false —
+/// which is exactly `it != end`, the premise
+/// [iterator.requirements.general] asks for.
+///
+/// Without this arm the early-exit spelling — the one a `find` lookup
+/// naturally takes — was read as no guard at all, and a dereference the
+/// program proves defined was refused.
+bool hasDominatingIteratorEndExitGuard(const clang::CompoundStmt &Body,
+                                       const clang::Expr *Use,
+                                       const clang::ValueDecl *IteratorVar,
+                                       clang::SourceManager &SM);
+
+/// The container a `c.begin()` (or cbegin/rbegin/crbegin) call names, or
+/// nullptr when Base is not that shape.
+///
+/// `*s.begin()` dereferences a TEMPORARY iterator rather than a named
+/// one, so derefOperatorReceiver reads no receiver from it at all and
+/// the read fell to the generic decline. The endpoint the temporary
+/// holds is stated by the container, which is what this names.
+const clang::ValueDecl *beginCallContainer(const clang::Expr *Base);
+
+/// True when a guard proves Container holds at least one element at Use
+/// — `if (!c.empty()) { ... }` around it, or `if (c.empty()) { throw; }`
+/// before it.
+///
+/// [container.reqmts] gives `c.empty()` the value `c.begin() == c.end()`,
+/// so a held `!c.empty()` states `begin() != end()` — exactly the premise
+/// [iterator.requirements.general] asks for before `*c.begin()` is
+/// defined.
+bool hasDominatingNonEmptyGuard(const clang::Stmt *Node, const clang::Expr *Use,
+                                const clang::ValueDecl *Container,
+                                clang::SourceManager &SM);
+
 /// True when Base, peeled of casts/parens, is `<Name>.operator->()` —
 /// the SAME call shape isSmartPointerArrowResult reads for a smart
 /// pointer, restated here with no smart-pointer-record restriction:
@@ -162,6 +217,14 @@ bool hasDominatingIteratorLoopGuard(const clang::CompoundStmt &Body,
 /// ValueDecl, or nullptr when Base is not this exact operator->() call
 /// shape.
 const clang::ValueDecl *arrowOperatorReceiver(const clang::Expr *Base);
+
+/// The named CLASS receiver a collected overloaded-dereference site
+/// designates, for either spelling: `it->m` (Base is the operator->
+/// call, read by arrowOperatorReceiver) or `*it` (Base is the receiver
+/// DeclRefExpr itself, since the collector records the operator* call as
+/// the site and its own arg 0 as the base). nullptr for a raw pointer,
+/// which is the caller's own separate arm.
+const clang::ValueDecl *derefOperatorReceiver(const clang::Expr *Base);
 
 /// True when Base, peeled of casts/parens, is `.first` of a
 /// `<map-like>.try_emplace(...)`/`.insert(...)`/`.emplace(...)` call's

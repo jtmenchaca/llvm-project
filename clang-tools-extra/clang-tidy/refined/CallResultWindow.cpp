@@ -1,6 +1,8 @@
 #include "CallResultWindow.h"
 #include "Arithmetic.h"
+#include "DeclaredJudgment/Diagnose.h"
 #include "DeclaredRefinement.h"
+#include "DerivationTrace.h"
 #include "RefinedWindows.h"
 #include "WindowNarrowing.h"
 #include "clang/AST/ASTContext.h"
@@ -159,9 +161,32 @@ multiReturnWindowOf(clang::ASTContext &Context,
     } else if (const auto *Ref =
                    clang::dyn_cast<clang::DeclRefExpr>(Stripped)) {
       if (const auto *Param =
-              clang::dyn_cast<clang::ParmVarDecl>(Ref->getDecl()))
+              clang::dyn_cast<clang::ParmVarDecl>(Ref->getDecl())) {
         ReturnWindow = guardedParamWindowAtUse(*Param, *Body,
                                                Return->getBeginLoc());
+      } else if (const auto *Var =
+                     clang::dyn_cast<clang::VarDecl>(Ref->getDecl())) {
+        // A returned LOCAL is the third readable shape, the sibling of
+        // the returned parameter above: `int32_t result = value + delta;
+        // if (result >= 0 && result <= 150) { return result; } return
+        // 0;` (A10.xfer.this's read_value) and `int32_t sum = a + b; if
+        // (sum >= 0 && sum <= 200) { return sum; } return 200;`
+        // (A10.seed.conversion's add_two_wide) both return a local whose
+        // window the enclosing guard states. Without this the whole
+        // callee declined, so a body whose every return IS bounded read
+        // as though nothing about it were known.
+        if (Var->isLocalVarDecl()) {
+          // The value-origin reading first (tighter when it answers),
+          // then the guard-at-this-return reading underneath it — the
+          // same two-tier order Integer.cpp's own flowing-local ladder
+          // takes.
+          ReturnWindow = localVarWindowAtUse(Context, *Body, *Var,
+                                             Return->getBeginLoc());
+          if (!ReturnWindow)
+            ReturnWindow = guardedVariableWindowAtUse(*Var, *Body,
+                                                      Return->getBeginLoc());
+        }
+      }
     }
     if (!ReturnWindow)
       return std::nullopt;
@@ -198,15 +223,18 @@ std::optional<SignedWindow> substitute(
   }
 
   if (const auto *Bin = clang::dyn_cast<clang::BinaryOperator>(Expr)) {
-    if (Bin->getOpcode() != clang::BO_Add && Bin->getOpcode() != clang::BO_Sub)
+    if (Bin->getOpcode() != clang::BO_Add && Bin->getOpcode() != clang::BO_Sub &&
+        Bin->getOpcode() != clang::BO_Mul)
       return std::nullopt;
     std::optional<SignedWindow> LHS = substitute(Bin->getLHS(), Args);
     std::optional<SignedWindow> RHS = substitute(Bin->getRHS(), Args);
     if (!LHS || !RHS)
       return std::nullopt;
-    return Bin->getOpcode() == clang::BO_Add
-               ? mathematicalSumWindow(*LHS, *RHS)
-               : mathematicalDifferenceWindow(*LHS, *RHS);
+    if (Bin->getOpcode() == clang::BO_Add)
+      return mathematicalSumWindow(*LHS, *RHS);
+    if (Bin->getOpcode() == clang::BO_Sub)
+      return mathematicalDifferenceWindow(*LHS, *RHS);
+    return mathematicalProductWindow(*LHS, *RHS);
   }
 
   return std::nullopt;
@@ -340,6 +368,14 @@ void checkCallResultWindows(
   Collector.TraverseStmt(const_cast<clang::Stmt *>(Function->getBody()));
 
   for (const CallFound &Found : Collector.Calls) {
+    // The DISPATCH seam for this reader's own answer about Found's call,
+    // mirroring ChronoInstant.cpp's checkChronoInstants: opened per call
+    // rather than per function, since without a span open declineSpan
+    // writes onto no span at all — every Report below then reported an
+    // undetermined whose trace carried no declined span, a reported
+    // undetermined always naming a blocking construct that this span is
+    // where it gets written down.
+    SpanScope Span("call-result-window", Found.Call);
     clang::SourceLocation Loc = Found.Call->getBeginLoc();
 
     const clang::Expr *ReturnExpr = singleReturnExprOf(Found.Callee->getBody());
@@ -356,13 +392,18 @@ void checkCallResultWindows(
       // shape the single-return path below already takes.
       if (std::optional<SignedWindow> Hull =
               multiReturnWindowOf(Context, Found.Callee)) {
+        Span.answered(declared_judgment::windowSpelling(*Hull));
         recordRefinedWindow(Found.Call->getSourceRange(), *Hull,
                             Found.Callee->getReturnType().getAsString());
         continue;
       }
-      Report(Loc, "undetermined: call-callee-body-not-single-return (the "
-                  "callee's body is not exactly one top-level return "
-                  "statement)");
+      Report(Loc,
+             "undetermined: " +
+                 projectedSentence(declineSpan(
+                     Context, "call-callee-body-not-single-return",
+                     Found.Call, Found.Call,
+                     "the callee's body is not exactly one top-level "
+                     "return statement")));
       continue;
     }
 
@@ -397,11 +438,19 @@ void checkCallResultWindows(
       if (std::optional<int64_t> Literal = integerLiteralValue(Arg)) {
         ArgWindow = SignedWindow{*Literal, *Literal};
       } else if (const clang::ParmVarDecl *CallerParam = signedParam(Arg)) {
-        ArgWindow = signedIntegerWindow(Context, CallerParam->getType());
+        // Guard-narrowed at this call site first, the declared range
+        // only when no guard states anything — the same order
+        // PlainArgumentWindow below takes.
+        ArgWindow = guardedVariableWindowAtUse(*CallerParam, *CallerBody, Loc);
+        if (!ArgWindow)
+          ArgWindow = signedIntegerWindow(Context, CallerParam->getType());
       } else if (const auto *Ref = clang::dyn_cast<clang::DeclRefExpr>(Arg)) {
         if (const auto *Var = clang::dyn_cast<clang::VarDecl>(Ref->getDecl())) {
-          if (Var->isLocalVarDecl())
+          if (Var->isLocalVarDecl()) {
             ArgWindow = localVarWindowAtUse(Context, *CallerBody, *Var, Loc);
+            if (!ArgWindow)
+              ArgWindow = guardedVariableWindowAtUse(*Var, *CallerBody, Loc);
+          }
         }
       }
       if (!ArgWindow) {
@@ -412,27 +461,40 @@ void checkCallResultWindows(
     }
 
     if (!EveryParamInteger) {
-      Report(Loc, "undetermined: call-callee-parameter-not-integer-window "
-                  "(a callee parameter is not a fixed-width signed integer "
-                  "type)");
+      Report(Loc,
+             "undetermined: " +
+                 projectedSentence(declineSpan(
+                     Context, "call-callee-parameter-not-integer-window",
+                     Found.Call, Found.Call,
+                     "a callee parameter is not a fixed-width signed "
+                     "integer type")));
       continue;
     }
     if (!EveryArgDerived) {
-      Report(Loc, "undetermined: call-argument-window-not-derived (an "
-                  "argument at this call site is not an integer literal, a "
-                  "signed parameter, or a straight-line local with a "
-                  "derivable window)");
+      Report(Loc,
+             "undetermined: " +
+                 projectedSentence(declineSpan(
+                     Context, "call-argument-window-not-derived", Found.Call,
+                     Found.Call,
+                     "an argument at this call site is not an integer "
+                     "literal, a signed parameter, or a straight-line "
+                     "local with a derivable window")));
       continue;
     }
 
     std::optional<SignedWindow> ResultWindow = substitute(ReturnExpr, Args);
     if (!ResultWindow) {
-      Report(Loc, "undetermined: call-return-expression-not-summarized "
-                  "(the callee's return expression is wider than a bare "
-                  "parameter or one +/- application)");
+      Report(Loc,
+             "undetermined: " +
+                 projectedSentence(declineSpan(
+                     Context, "call-return-expression-not-summarized",
+                     Found.Call, Found.Call,
+                     "the callee's return expression is wider than a bare "
+                     "parameter or one +/- application")));
       continue;
     }
 
+    Span.answered(declared_judgment::windowSpelling(*ResultWindow));
     recordRefinedWindow(Found.Call->getSourceRange(), *ResultWindow,
                         Found.Callee->getReturnType().getAsString());
   }
@@ -444,6 +506,35 @@ std::optional<SignedWindow> callResultWindowThroughCallee(
     const std::function<std::optional<SignedWindow>(const clang::Expr *)>
         &ArgumentWindow) {
   if (!Callee || !Callee->hasBody())
+    return std::nullopt;
+  // A SYSTEM-HEADER body is not this unit's construct — the SAME
+  // boundary isJudgeableCallee above already draws for the collection
+  // side, drawn here too because this reader is what the DERIVATION
+  // side (assignedValueWindow's own call arm, DeclaredJudgment's
+  // transferCall) reaches.
+  //
+  // hasBody() is true for every std:: template clang instantiates, so
+  // without this test the readers below walk libc++'s own internals.
+  // `std::accumulate(v.begin(), v.end(), 0)` is exactly that: its body
+  // is a loop over `__init` ending in `return __init;`, which
+  // singleReturnExprOf declines and multiReturnWindowOf then reads as a
+  // returned LOCAL — whose window guardedVariableWindowAtUse seeds at
+  // the DECLARED TYPE's full range and narrows by nothing, since no
+  // guard in libc++'s loop bounds it. That full int range is the return
+  // TYPE, not the value's flowing set, and it reached the sink as
+  // though it were derived — A7.xfer.reduce's own three `Age{total}`
+  // sinks, all three firing [-2147483648, 2147483647] against Age's
+  // [0, 150].
+  //
+  // The honest set for such a call is what the ALGORITHM's own clause
+  // states over the construction it was handed ([accumulate]'s fold,
+  // which TransferOps.cpp's own accumulate arm computes). Declining
+  // here lets the caller's ladder continue to that reader instead of
+  // stopping at a window this unit never derived. A call no model
+  // answers is left undetermined, naming the call — never served its
+  // return type.
+  if (Context.getSourceManager().isInSystemHeader(
+          Callee->getBody()->getBeginLoc()))
     return std::nullopt;
   const clang::Expr *ReturnExpr = singleReturnExprOf(Callee->getBody());
   if (!ReturnExpr)
@@ -498,13 +589,27 @@ callResultWindowOf(clang::ASTContext &Context, const clang::CallExpr *Call,
       [&](const clang::Expr *Arg) -> std::optional<SignedWindow> {
     if (std::optional<int64_t> Literal = integerLiteralValue(Arg))
       return SignedWindow{*Literal, *Literal};
-    if (const clang::ParmVarDecl *CallerParam = signedParam(Arg))
+    if (const clang::ParmVarDecl *CallerParam = signedParam(Arg)) {
+      // The guards enclosing THIS call state the argument's window here
+      // — `if (n >= 0 && n <= 9) { ... add_one(n) ... }` passes [0, 9],
+      // not int32_t's full range. Reading the declared type alone threw
+      // away the very fact the call site's own guard establishes, which
+      // is the fact every A10 row is built on.
+      if (CallerBody)
+        if (std::optional<SignedWindow> Guarded = guardedVariableWindowAtUse(
+                *CallerParam, *CallerBody, Call->getBeginLoc()))
+          return Guarded;
       return signedIntegerWindow(Context, CallerParam->getType());
+    }
     if (const auto *Ref = clang::dyn_cast<clang::DeclRefExpr>(Arg)) {
       if (const auto *Var = clang::dyn_cast<clang::VarDecl>(Ref->getDecl()))
-        if (Var->isLocalVarDecl() && CallerBody)
-          return localVarWindowAtUse(Context, *CallerBody, *Var,
-                                     Call->getBeginLoc());
+        if (Var->isLocalVarDecl() && CallerBody) {
+          if (std::optional<SignedWindow> Origin = localVarWindowAtUse(
+                  Context, *CallerBody, *Var, Call->getBeginLoc()))
+            return Origin;
+          return guardedVariableWindowAtUse(*Var, *CallerBody,
+                                            Call->getBeginLoc());
+        }
     }
     return std::nullopt;
   };

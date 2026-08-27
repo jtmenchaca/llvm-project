@@ -10,12 +10,17 @@
 #include "DeclaredJudgment/Pattern/StringImage.h"
 #include "DeclaredRefinement.h"
 #include "KernelSeam.h"
+#include "clang/AST/ASTContext.h"
 #include "clang/Basic/SourceLocation.h"
 
 namespace clang::tidy::refined {
 namespace declared_judgment {
 
-bool judgeStringImage(KernelSeam *Seam, const ConstructionSite &Site,
+/// Context is read for the flowing expression's SOURCE SPELLING — the
+/// value-out-of-range sentence an exactly-known string takes names the
+/// position it is about (`s is "0.5"`), which is the spelling.
+bool judgeStringImage(clang::ASTContext &Context, KernelSeam *Seam,
+                      const ConstructionSite &Site,
                       const PatternConstraint &Pattern,
                       const StringImage &Image, clang::SourceLocation Loc,
                       const ReportFn &Report);

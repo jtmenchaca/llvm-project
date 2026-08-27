@@ -54,8 +54,37 @@ std::optional<SignedWindow> signedIntegerWindow(clang::ASTContext &Context,
 /// dead, the same "no window claim owed" reading Window.Lo > Window.Hi
 /// already carries for an emptied hull.
 void filterExactToWindow(SignedWindow &Window) {
+  // An exclusion the window has since moved past states nothing more:
+  // once `x >= 2` has trimmed [0, 200] to [2, 200], an exclusion of 1 is
+  // already outside the hull, and an exclusion that lands ON a new edge
+  // is that edge's own bound rather than an interior hole. Dropping both
+  // keeps the spelling equal to the set and never widens it.
+  if (!Window.Excluded.empty()) {
+    std::vector<int64_t> KeptExclusions;
+    for (int64_t Value : Window.Excluded) {
+      if (Value > Window.Lo && Value < Window.Hi)
+        KeptExclusions.push_back(Value);
+      else if (Value == Window.Lo)
+        Window.Lo++;
+      else if (Value == Window.Hi)
+        Window.Hi--;
+    }
+    Window.Excluded = std::move(KeptExclusions);
+  }
   if (!Window.Exact)
     return;
+  // A scatter states its members outright, so an exclusion is applied to
+  // the list and then has nothing left to say.
+  if (!Window.Excluded.empty()) {
+    std::vector<int64_t> KeptMembers;
+    for (int64_t Member : *Window.Exact) {
+      if (!std::binary_search(Window.Excluded.begin(), Window.Excluded.end(),
+                              Member))
+        KeptMembers.push_back(Member);
+    }
+    *Window.Exact = std::move(KeptMembers);
+    Window.Excluded.clear();
+  }
   std::vector<int64_t> Kept;
   for (int64_t Member : *Window.Exact) {
     if (Member >= Window.Lo && Member <= Window.Hi)
@@ -82,6 +111,21 @@ const clang::VarDecl *namedVar(const clang::Expr *E) {
 
 std::optional<int64_t> integerLiteralValue(const clang::Expr *E) {
   E = E->IgnoreParenImpCasts();
+  // A DEFAULTED argument's value is the default expression's own value —
+  // [dcl.fct.default]: "this initializer-clause is used as a default
+  // argument", with the clause's own example stating `point(1)` as
+  // equivalent to `point(1,4)` (specifications/cpp/source/
+  // declarations.tex 4329-4359). The node clang builds for it,
+  // CXXDefaultArgExpr, is not a cast, so IgnoreParenImpCasts leaves it
+  // in place and every literal reading below looked straight past a
+  // value the declaration states exactly. Measured on
+  // `std::stoi(std::string("200"))` (pnpm cpp:ast:dump,
+  // A1.seed.boundary): the call carries THREE arguments, the trailing
+  // two CXXDefaultArgExpr, and the base argument read here decided
+  // whether the literal text was folded at all.
+  if (const auto *Defaulted = clang::dyn_cast<clang::CXXDefaultArgExpr>(E))
+    if (const clang::Expr *Used = Defaulted->getExpr())
+      E = Used->IgnoreParenImpCasts();
   // A unary-minus/plus-wrapped literal is the literal's own value —
   // `-1` parses as UnaryOperator(Minus, IntegerLiteral 1).
   if (const auto *UO = clang::dyn_cast<clang::UnaryOperator>(E)) {
@@ -183,10 +227,12 @@ bool applyComparisonBound(const clang::Expr *Cond,
     Narrowed = true;
     break;
   case clang::BO_NE:
-    // An excluded value narrows the WINDOW only at its own edges — an
-    // interior exclusion is a hole one window cannot state. An Exact
-    // scatter CAN state it: the excluded member just leaves the list
-    // ({149, 151} minus 151 is {149}).
+    // An excluded value at an EDGE moves that edge. An Exact scatter
+    // states an interior exclusion by dropping the member from the list
+    // ({149, 151} minus 151 is {149}). An interior exclusion with no
+    // scatter is recorded in Excluded — [0, 200] with `!= 175` is the
+    // set [0, 200] \ {175}, and reporting the bare hull [0, 200] instead
+    // states a set WIDER than the one derived.
     if (Window.Exact) {
       auto Excluded =
           std::find(Window.Exact->begin(), Window.Exact->end(), *Bound);
@@ -201,6 +247,15 @@ bool applyComparisonBound(const clang::Expr *Cond,
     } else if (Window.Hi == *Bound) {
       Window.Hi--;
       Narrowed = true;
+    } else if (!Window.Exact && *Bound > Window.Lo && *Bound < Window.Hi) {
+      // Strictly interior, and no scatter already states the members.
+      // Kept sorted and deduplicated so the spelling is stable.
+      auto At = std::lower_bound(Window.Excluded.begin(),
+                                 Window.Excluded.end(), *Bound);
+      if (At == Window.Excluded.end() || *At != *Bound) {
+        Window.Excluded.insert(At, *Bound);
+        Narrowed = true;
+      }
     }
     break;
   default:

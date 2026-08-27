@@ -53,10 +53,22 @@ namespace clang::tidy::refined {
 /// along the way proved a closed member list — the ordinary case,
 /// where Lo/Hi is the whole claim. A construct that is fully known
 /// owes its exact set, not just its hull.
+///
+/// Excluded carries the values an inequality guard REMOVED from the
+/// interior of [Lo, Hi]. An `x != 175` under a `[0, 200]` window states
+/// a real set — [0, 200] \ {175} — that neither Lo/Hi nor Exact can
+/// hold: the bounds still describe the hull, and Exact is a closed
+/// member list a `!=` guard never proves. Dropping the exclusion made
+/// the reported set WIDER than the derived one, which is why it is
+/// carried rather than discarded. Sorted and deduplicated, and every
+/// member sits strictly inside (Lo, Hi) — an exclusion AT an edge moves
+/// that edge instead (the narrowing below already does this), so an
+/// edge value never appears here. Empty in the ordinary case.
 struct SignedWindow {
   int64_t Lo;
   int64_t Hi;
   std::optional<std::vector<int64_t>> Exact;
+  std::vector<int64_t> Excluded;
 };
 
 /// Recognizes T as a fixed-width SIGNED integer type and returns its
@@ -222,6 +234,22 @@ std::optional<SignedWindow>
 guardedParamWindowAtUse(const clang::ParmVarDecl &Param,
                          const clang::CompoundStmt &Body,
                          clang::SourceLocation Use);
+
+/// The same reading for ANY fixed-width signed integer variable — the
+/// generalization guardedParamWindowAtUse is now a thin name over.
+/// Seeds from the variable's own declared type window and narrows it by
+/// every guard dominating Use, in the identical three shapes documented
+/// above (then-branch enclosure, same-condition left conjuncts,
+/// early-return fall-through). Reads a LOCAL the same way, which is what
+/// a callee returning a guarded local needs: `int32_t result = value +
+/// delta; if (result >= 0 && result <= 150) { return result; }` states
+/// [0, 150] for that return, a window localVarWindowAtUse itself
+/// declines (its RHS is a compound expression, not one of the two
+/// value-origin shapes it reads).
+std::optional<SignedWindow>
+guardedVariableWindowAtUse(const clang::VarDecl &Var,
+                           const clang::CompoundStmt &Body,
+                           clang::SourceLocation Use);
 
 /// The wire literal for the window Lo..Hi, integer, as an
 /// atLeast/atMost/integer conjunction — encodeEnclosure's own shape

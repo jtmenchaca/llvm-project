@@ -1,6 +1,7 @@
 #include "ForeignEdge.h"
 #include "ForeignEdge/Internal.h"
 #include "DeclaredRefinement.h"
+#include "DerivationTrace.h"
 #include "FloatPremise.h"
 #include "KernelSeam.h"
 #include "RefinedWindows.h"
@@ -73,6 +74,21 @@ void checkForeignEdges(
       collectForeignPopenSites(Context, *const_cast<clang::CompoundStmt *>(Body));
 
   for (const ForeignPopenSite &Site : Sites) {
+    // The DISPATCH seam for this reader's own answer about Site,
+    // mirroring ChronoInstant.cpp's checkChronoInstants: opened per
+    // popen site rather than per function, since without a span open
+    // declineSpan writes onto no span at all — the fact-unreadable
+    // Report below then reported an undetermined whose trace carried
+    // no declined span, a reported undetermined always naming a
+    // blocking construct that this span is where it gets written down.
+    // Opened at Site.PopenCall (Site.Loc's own construct), not
+    // Site.ScanCall: DerivationTrace::open's own root-level line-scope
+    // gate (touchesRequestedLine) refuses a span that does not touch
+    // the traced line, and the fact-unreadable Report below fires at
+    // Site.Loc — the popen() call's own line — while ScanCall is the
+    // fscanf() several statements later, on a different line.
+    SpanScope Span("foreign-edge", Site.PopenCall);
+
     // cross.6: read the sibling fact file — missing vs. unreadable are
     // told apart by readForeignFact's own two distinct Reason prefixes.
     std::string FactPath = ForeignFactPath(Site.TargetPath);
@@ -81,7 +97,20 @@ void checkForeignEdges(
     std::optional<ForeignFunctionFact> Fact =
         readForeignFact(FactPath, DisplayFactPath, Reason);
     if (!Fact) {
-      Report(Site.Loc, "undetermined: " + Reason);
+      // Reason's own leading token, up to its first colon, is the gate
+      // ("foreign-edge-fact-missing" or "foreign-edge-fact-unreadable")
+      // readForeignFact already named; the text after it is what this
+      // site's own fact read held.
+      size_t ColonAt = Reason.find(':');
+      std::string Gate =
+          ColonAt == std::string::npos ? Reason : Reason.substr(0, ColonAt);
+      std::string Held = ColonAt == std::string::npos
+                              ? Reason
+                              : Reason.substr(ColonAt + 2);
+      Report(Site.Loc,
+             "undetermined: " +
+                 projectedSentence(declineSpan(Context, Gate, Site.ScanCall,
+                                               Site.ScanCall, Held)));
       continue;
     }
 
@@ -257,6 +286,8 @@ void checkForeignEdges(
       }
     }
 
+    Span.answered("[" + std::to_string(NumberLo) + ", " +
+                  std::to_string(NumberHi) + "]");
     recordScannedWindow(Site, Context, NumberLo, NumberHi);
   }
 }

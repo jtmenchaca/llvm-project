@@ -1,4 +1,5 @@
 #include "LambdaCaptureWindow.h"
+#include "DerivationTrace.h"
 #include "RefinedWindows.h"
 #include "WindowNarrowing.h"
 #include "clang/AST/ASTContext.h"
@@ -231,6 +232,16 @@ public:
       if (!Var || !Var->isLocalVarDecl())
         continue;
 
+      // The DISPATCH seam for this reader's own answer about this
+      // capture, mirroring ChronoInstant.cpp's checkChronoInstants:
+      // opened per capture rather than per function, since without a
+      // span open declineSpan writes onto no span at all — the Report
+      // below then reported an undetermined whose trace carried no
+      // declined span, a reported undetermined always naming a
+      // blocking construct that this span is where it gets written
+      // down.
+      SpanScope Span("lambda-capture-window", Lambda);
+
       if (Capture.getCaptureKind() == clang::LCK_ByRef &&
           isMutatedInBody(*Var, Lambda->getBody())) {
         // The mutated-by-reference construct this file's own header
@@ -263,6 +274,7 @@ public:
           std::optional<SignedWindow> Declared =
               signedIntegerWindow(Context, Var->getType());
           if (Declared) {
+            Span.answered(Var->getType().getAsString());
             recordRefinedWindow(
                 clang::SourceRange(Capture.getLocation(), Capture.getLocation()),
                 *Declared, Var->getType().getAsString());
@@ -270,10 +282,13 @@ public:
           }
         }
         Report(Capture.getLocation(),
-               "undetermined: lambda-byref-capture-mutated-not-derived (" +
-                   Var->getName().str() +
-                   " is captured by reference and reassigned inside the "
-                   "closure's own body)");
+               "undetermined: " +
+                   projectedSentence(declineSpan(
+                       Context, "lambda-byref-capture-mutated-not-derived",
+                       Lambda, Lambda,
+                       Var->getName().str() +
+                           " is captured by reference and reassigned "
+                           "inside the closure's own body")));
         continue;
       }
 
@@ -289,6 +304,7 @@ public:
       if (!Window)
         continue; // localVarWindowAtUse's own decline — not a site this unit reports
 
+      Span.answered(Var->getType().getAsString());
       recordRefinedWindow(
           clang::SourceRange(Capture.getLocation(), Capture.getLocation()),
           *Window, Var->getType().getAsString());

@@ -86,6 +86,17 @@ TransferredImage transferCall(clang::ASTContext &Context,
       if (Out.Window)
         return Out;
     }
+    // No dominating identity guard — a function-pointer local whose own
+    // initializer fixes the identity for its lifetime answers the same
+    // body ([conv.func]); A10.sink.ret's `int32_t (*f)(int32_t) =
+    // identity;` is that shape.
+    if (const clang::FunctionDecl *Initialized =
+            initializedFunctionIdentity(CalleeRef->getDecl(), Site.Body)) {
+      Out.Window =
+          callResultWindowThroughCallee(Context, Initialized, Call, operandWindow);
+      if (Out.Window)
+        return Out;
+    }
   }
 
   if (std::optional<BodilessReturnWindow> Bodiless =

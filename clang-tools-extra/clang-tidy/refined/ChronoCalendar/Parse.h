@@ -85,11 +85,25 @@ ParseResult scanIsoSubsetFormat(llvm::StringRef Format, llvm::StringRef Source);
 ///    literalInitializer, StringIndexBounds.cpp, already takes: a
 ///    non-literal format was never something this walk could read
 ///    flags from, format or no format).
+/// FailureObserved is set when the program READS BACK the stream's own
+/// failure state after this parse — `in.fail()`, `!in`, `in.good()`,
+/// `in.rdstate()`. [time.parse]p"failure" makes a mismatched parse call
+/// `setstate(ios_base::failbit)`, and [ios.base] supplies exactly those
+/// observers for asking about it, so a program that checks one is using
+/// the interface as specified rather than harboring a defect — the same
+/// reading LiteralYmd's own ValidityObserved takes for a `.ok()` read
+/// back on an out-of-range calendar construction.
 struct ParseCallFound {
   const clang::Expr *Expr;
   std::string FormatStr;
   std::string SourceStr;
   bool SourceIsLiteral = false;
+  const clang::Expr *StreamExpr = nullptr;
+  bool FailureObserved = false;
+  /// The format string that PRODUCED this stream's text, when the
+  /// source is a std::format result rather than a literal — see
+  /// formatProducedStreamSource below. Empty for every other source.
+  std::string ProducingFormatStr;
 };
 
 /// The NTCTS format string a `parse`/`from_stream` call's own `fmt`
@@ -125,6 +139,49 @@ std::optional<std::string> literalFormatString(const clang::Expr *E);
 /// can read without inventing one, the same "no invention past what
 /// the AST states" discipline literalInitializer itself takes.
 std::optional<std::string> literalStreamSource(const clang::Expr *StreamExpr);
+
+/// The chrono FORMAT STRING that PRODUCED the text this stream was
+/// built from, when the istringstream's own source is a
+/// `std::format(...)` result rather than a string literal —
+/// `std::string text = std::format("{:%FT%TZ}", original);
+/// std::istringstream in{text};` (A6.edge.json's round-trip shape).
+///
+/// This is the second way a parse site is fully decidable, and it needs
+/// no literal text at all. [time.format.spec]'s conversion specifiers
+/// state exactly what characters a format emits, and
+/// [time.parse.spec]'s state exactly what characters the matching flag
+/// consumes; %F emits/consumes %Y-%m-%d, %T emits/consumes %H:%M:%S,
+/// and every non-flag character passes through and is parsed unchanged
+/// ([time.parse]p"All characters in the format string that are not
+/// represented in [time.parse.spec], except for whitespace, are parsed
+/// unchanged from the stream"). So when the SAME format string both
+/// produced the text and consumes it, the scan matches by construction:
+/// the parse reads back every field the format wrote, in the order it
+/// wrote them, with nothing left over on either side — [time.parse]'s
+/// own failbit clause cannot fire.
+///
+/// Returns the format string so the caller can check it against the
+/// parse's own; std::nullopt for every other source shape.
+std::optional<std::string>
+formatProducedStreamSource(const clang::Expr *StreamExpr);
+
+/// The chrono-format spec inside a std::format format string —
+/// `"{:%FT%TZ}"` gives `"%FT%TZ"`, the exact text a matching
+/// std::chrono::parse would be handed.
+///
+/// [format.string.general] gives a replacement field as
+/// `{` arg-id(opt) (`:` format-spec)(opt) `}`, and [time.format]'s own
+/// chrono-format-spec is that format-spec for a chrono argument. This
+/// reads exactly the ONE-replacement-field, no-arg-id shape — a format
+/// string that is nothing but `{:` spec `}` — since anything else emits
+/// surrounding text the parse would then have to consume, which is a
+/// different question from whether the two specs agree.
+///
+/// Returns the empty string for every other shape, which no parse
+/// format string ever equals (a parse format naming no flags at all
+/// consumes nothing and is not a shape this unit reads), so a caller
+/// comparing against a real format string never matches by accident.
+std::string chronoSpecOfFormatString(llvm::StringRef FormatText);
 
 } // namespace chrono_calendar
 } // namespace clang::tidy::refined

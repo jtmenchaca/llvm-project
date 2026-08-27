@@ -54,6 +54,37 @@
 //    operand's own window converted into their common_type_t's Period
 //    (the FINER of the two — [time.traits.spec]) and summed/subtracted
 //    endpoint-wise.
+//  - `tp1 - tp2` between two TIME_POINTS
+//    ([time.point.nonmember]'s own `operator-(const time_point&, const
+//    time_point&)`, \returns "lhs.time_since_epoch() -
+//    rhs.time_since_epoch()"), and `tp.time_since_epoch()` itself
+//    ([time.point.observer], \returns "d_"). An instant is carried as
+//    a SYMBOLIC ANCHOR plus an offset window from it (InstantWindow in
+//    the .cpp), because the fixtures' own anchor — a `const` global
+//    initialized from `sys_days{year{2024}/1/1}` — has no epoch count
+//    this walk can read, while the DIFFERENCE cancels that unknown
+//    count exactly. A guard comparing two instants
+//    ([time.point.comparisons] reduces each to the same comparison on
+//    the two time_since_epoch() durations) bounds the offset; `tp ±
+//    dur` ([time.point.nonmember]'s other overloads,
+//    `CT(lhs.time_since_epoch() ± rhs)`) shifts it.
+//
+//    Two positions with DIFFERENT anchors still state a difference, and
+//    the difference is the result Rep's FULL window. Both operands hold
+//    counts from ONE clock epoch ([time.point.general]), so their
+//    difference is a value of the Rep whatever that epoch is — an
+//    unconstrained count, which every reader in this tree answers as
+//    the type's own range rather than declining. A guard positioning
+//    both sides still produces its own tighter window first; this is
+//    the widest true claim, reached only after the shared-anchor and
+//    the steady-clock paths decline. `tp.time_since_epoch()` on an
+//    unanchored receiver reads the same way, for the same clause.
+//
+//    steady_clock is excluded from both. [time.clock.steady] orders two
+//    of its time_points against each other and states nothing about
+//    where its epoch sits, so its unordered differences and its lone
+//    epoch counts keep their declines rather than being widened past
+//    what that clause says.
 //
 // A duration source outside every shape above (a call result other
 // than duration_cast, `system_clock::now() - start`'s own live-clock
@@ -107,6 +138,7 @@
 
 #include "WindowNarrowing.h"
 #include "clang/Basic/SourceLocation.h"
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/StringRef.h"
 #include <functional>
 #include <optional>
@@ -174,10 +206,21 @@ void checkChronoDurationWindows(
 /// sentence, the same no-diagnostic-here posture callResultWindowOf/
 /// callResultWindowThroughCallee already take, naming staying with the
 /// CONSUMING unit, not this derivation).
+/// SiteConditions is the caller's own list of guards enclosing the SINK
+/// being judged (assignedValueWindow's own Conditions, WindowNarrowing/
+/// LocalWindow.cpp). It matters for an INSTANT source: a local whose
+/// initializer computes `t - REFERENCE` is DECLARED above the guard
+/// that bounds t, so the body walk — which reads only guards enclosing
+/// the initializer — sees none of them, and the sink's own enclosing
+/// conditions are the only statement of t's position at the point being
+/// judged. Empty is the correct value wherever the caller has no such
+/// list; every non-instant shape reads identically either way.
 std::optional<SignedWindow>
 chronoDurationCountWindow(clang::ASTContext &Context,
                           const clang::Expr *Receiver,
-                          const clang::CompoundStmt *Body);
+                          const clang::CompoundStmt *Body,
+                          llvm::ArrayRef<const clang::Expr *> SiteConditions =
+                              {});
 
 } // namespace clang::tidy::refined
 

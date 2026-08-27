@@ -11,6 +11,7 @@
 #include "Powers.h"
 #include "clang/AST/DeclCXX.h"
 #include "clang/AST/Expr.h"
+#include "clang/AST/ExprCXX.h"
 #include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/AST/Stmt.h"
 #include "llvm/Support/Casting.h"
@@ -41,6 +42,51 @@ std::string floatImageSpelling(const FloatImage &Image) {
     return Spelling + "}";
   }
   return floatWindowSpelling(Image.Window);
+}
+
+/// The value spelling when the image names EXACTLY ONE value, and
+/// nothing otherwise. The brace form the float axis already prints is
+/// the value slot's spelling — the corpus writes `stored is {44}` — so
+/// this reuses floatImageSpelling rather than re-deriving one.
+///
+/// A NaN-admitting image is never a singleton: the finite value and NaN
+/// are two members. Neither is an image carrying its own symbolic
+/// Spelling ("a k-ulp window around 2") — that names a window the
+/// operation states, not one value.
+std::optional<std::string> floatImageSingleton(const FloatImage &Image) {
+  if (Image.AdmitsNaN || Image.NaNOnly || Image.Spelling)
+    return std::nullopt;
+  if (Image.Exact) {
+    if (Image.Exact->size() != 1)
+      return std::nullopt;
+    return floatImageSpelling(Image);
+  }
+  if (Image.Window.Lo != Image.Window.Hi)
+    return std::nullopt;
+  return floatImageSpelling(Image);
+}
+
+/// The same, for the transfer ladder's FloatSet. One member means: one
+/// finite value and no non-finite member, or exactly one non-finite
+/// member and no finite part (`{+∞}` from an overflow). floatSetSpelling
+/// already prints both as the brace form the corpus writes.
+std::optional<std::string> floatSetSingleton(const FloatSet &Set) {
+  if (Set.Undefined)
+    return std::nullopt;
+  int NonFinite = (Set.PlusInfinity ? 1 : 0) + (Set.MinusInfinity ? 1 : 0) +
+                  (Set.NaN ? 1 : 0);
+  if (!Set.HasFinite)
+    return NonFinite == 1 ? std::optional<std::string>(floatSetSpelling(Set))
+                          : std::nullopt;
+  if (NonFinite != 0)
+    return std::nullopt;
+  if (Set.Exact)
+    return Set.Exact->size() == 1
+               ? std::optional<std::string>(floatSetSpelling(Set))
+               : std::nullopt;
+  if (Set.Window.Lo != Set.Window.Hi)
+    return std::nullopt;
+  return floatSetSpelling(Set);
 }
 
 std::optional<FloatImage> flowingFloatImage(clang::ASTContext &Context,
@@ -252,6 +298,20 @@ bool judgeFloatWindowSite(clang::ASTContext &Context, KernelSeam *Seam,
                 Image->Window.Hi > DeclaredWindow->Hi;
     }
     if (Escapes) {
+      // A SINGLETON is a decided defect, not a containment question —
+      // the same routing the integer axis takes. The image named ONE
+      // value and the declared window is two compile-time constants, so
+      // nothing about the answer is open, and the sentence names the
+      // POSITION and the value it holds rather than the set. A
+      // multi-member image keeps the containment sentence below: more
+      // than one value flows and which one arrives is the open question
+      // that sentence states.
+      if (std::optional<std::string> Only = floatImageSingleton(*Image)) {
+        Report(Loc, valueOutOfRangeSentence(
+                        Context, Site.Value, Site.Declared, *Only,
+                        floatWindowSpelling(*DeclaredWindow)));
+        return true;
+      }
       Report(Loc, "declared-refinement-containment-refuted: a value of type '" +
                       floatImageSpelling(*Image) +
                       "' is not assignable to type '" +
@@ -322,6 +382,17 @@ bool judgeFloatWindowSite(clang::ASTContext &Context, KernelSeam *Seam,
     }
     if (Admitted)
       return true;
+    // The transfer ladder's own singleton, routed the same way the image
+    // arm above routes its own: one member — a finite value the ladder
+    // pinned, or a lone infinity an overflow produced — is a decided
+    // defect against a window of two compile-time constants, so the
+    // sentence names the position and the value.
+    if (std::optional<std::string> Only = floatSetSingleton(*Flowing)) {
+      Report(Loc,
+             valueOutOfRangeSentence(Context, Site.Value, Site.Declared, *Only,
+                                     floatWindowSpelling(*DeclaredWindow)));
+      return true;
+    }
     Report(Loc, "declared-refinement-containment-refuted: a value of type '" +
                     floatSetSpelling(*Flowing) +
                     "' is not assignable to type '" +
@@ -355,7 +426,18 @@ bool judgeFloatWindowSite(clang::ASTContext &Context, KernelSeam *Seam,
           // answered through flowingFloatImage above, and a call whose
           // window floatOperandWindow reads answered through the arm
           // above that. Reaching here means no reader claimed it.
-          if (Call && Call->getType()->isFloatingType()) {
+          //
+          // An OVERLOADED OPERATOR is not such a call. `v[0]` on a
+          // std::vector<double> is a CXXOperatorCallExpr, so it matched
+          // this arm and was refused as an opaque double — but a
+          // container element read is a value with a derivation this unit
+          // has no float reader for yet, not an opaque function result.
+          // Refusing it states a set the program never proved. It
+          // DECLINES here instead, which is what an unread initializer
+          // owes, and the same for `*it` and every other operator
+          // spelling that reads a stored value.
+          if (Call && !clang::isa<clang::CXXOperatorCallExpr>(Call) &&
+              Call->getType()->isFloatingType()) {
             Report(Loc,
                    "declared-refinement-containment-refuted: a value of type "
                    "'" +

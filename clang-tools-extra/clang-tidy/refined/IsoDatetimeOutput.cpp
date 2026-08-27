@@ -1,5 +1,6 @@
 #include "IsoDatetimeOutput.h"
 #include "DeclNames.h"
+#include "DerivationTrace.h"
 #include "RefinedWindows.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
@@ -74,7 +75,22 @@ struct GrammarFact {
   int64_t Length;
 };
 
-GrammarFact grammarFactFor(ConversionForm Form) {
+/// The bytes %S adds beyond its own two seconds digits for an argument
+/// whose Period is sub-second: a localized decimal point plus exactly
+/// FractionalWidth digits ([time.format.spec] %S, time.tex:10731-10738).
+/// Zero for a seconds- or days-precision argument, which emits no
+/// fraction at all.
+///
+/// The decimal point counts as ONE byte. The clause localizes the
+/// character but not its count, and every position this unit reads runs
+/// under std::format's own default (non-L) formatting, whose locale is
+/// the classic one — a single '.'.
+int64_t fractionBytes(int64_t FractionalWidth) {
+  return FractionalWidth > 0 ? FractionalWidth + 1 : 0;
+}
+
+GrammarFact grammarFactFor(ConversionForm Form, int64_t FractionalWidth) {
+  const int64_t Fraction = fractionBytes(FractionalWidth);
   switch (Form) {
   case ConversionForm::F:
     // %F: "Equivalent to %Y-%m-%d" (time.tex:10660-10662) -- YYYY-MM-DD,
@@ -85,25 +101,27 @@ GrammarFact grammarFactFor(ConversionForm Form) {
     return {std::string(IsoDateSource), 10};
   case ConversionForm::T:
     // %T: "Equivalent to %H:%M:%S" (time.tex:10746-10748) -- HH:MM:SS,
-    // 8 bytes, restricted by this unit's own recognized-argument-type
-    // gate (checkIsoDatetimeOutput below) to a SECONDS-precision
-    // sys_time, excluding %S's own sub-second variable-width case
-    // (time.tex:10734-10738).
-    return {std::string(IsoTimeSource), 8};
+    // 8 bytes, plus %S's own decimal fraction when the argument's
+    // Period is sub-second (time.tex:10734-10738), whose digit count
+    // that Period alone determines. IsoTimeSource's own trailing
+    // `(?:\.\d+)?` already admits the fraction, so only the exact
+    // length moves.
+    return {std::string(IsoTimeSource), 8 + Fraction};
   case ConversionForm::FT:
     // %FT%T: the two forms above joined by a literal 'T' -- 10 + 1 + 8
-    // = 19 bytes, the same Z-less assembly iso_datetime_window.go's own
-    // "datetime" pattern takes minus its trailing (?:Z) (this unit
-    // reads a SECONDS value with no UTC-offset/zone specifier in the
-    // recognized format string, so no Z suffix is stated).
-    return {std::string(IsoDateSource) + "T" + IsoTimeSource, 19};
+    // = 19 bytes plus %S's own fraction, the same Z-less assembly
+    // iso_datetime_window.go's own "datetime" pattern takes minus its
+    // trailing (?:Z) (the recognized format string carries no
+    // UTC-offset/zone specifier, so no Z suffix is stated).
+    return {std::string(IsoDateSource) + "T" + IsoTimeSource, 19 + Fraction};
   case ConversionForm::FTZ:
-    // %FT%TZ: FT's own 19 bytes plus the trailing LITERAL 'Z' -- 20
-    // bytes, the same "datetime" pattern iso_datetime_window.go compiles
-    // WITH its trailing (?:Z) kept (this form states the Zulu/UTC
-    // designator explicitly in the format string itself, so the
-    // compiled grammar's own Z suffix applies here, unlike FT above).
-    return {std::string(IsoDateSource) + "T" + IsoTimeSource + "Z", 20};
+    // %FT%TZ: FT's own bytes plus the trailing LITERAL 'Z' -- 20 for a
+    // seconds-precision argument, plus %S's own fraction otherwise; the
+    // same "datetime" pattern iso_datetime_window.go compiles WITH its
+    // trailing (?:Z) kept (this form states the Zulu/UTC designator
+    // explicitly in the format string itself, unlike FT above).
+    return {std::string(IsoDateSource) + "T" + IsoTimeSource + "Z",
+            20 + Fraction};
   }
   return {};
 }
@@ -230,13 +248,67 @@ bool isInStdChronoNamespace(const clang::CXXRecordDecl *Record) {
 /// ClassTemplateSpecializationDecl dyn_cast on it would simply fail
 /// and fall through, but checking the plain-class shape first keeps
 /// the two recognized shapes from interleaving).
-enum class ArgumentGranularity { Days, Seconds, CalendarDate, Other };
+/// A SUB-SECOND granularity carries the number of fractional digits
+/// [time.format.spec]'s own %S emits for it, so a millisecond or
+/// microsecond instant is a determined string rather than a decline.
+///
+/// %S (time.tex:10731-10738): "If the precision of the input cannot be
+/// exactly represented with seconds, then the format is a decimal
+/// floating-point number with a fixed format and a precision matching
+/// that of the precision of the input (or to a microseconds precision
+/// if the conversion to floating-point decimal seconds cannot be made
+/// within 18 fractional digits)." That precision is `hh_mm_ss`'s own
+/// `fractional_width` (time.tex:8471-8475): "the smallest possible
+/// integer in the range [0, 18] such that precision will exactly
+/// represent all values of Duration. If no such value of
+/// fractional_width exists, then fractional_width is 6."
+///
+/// Both clauses make the digit count a function of the PERIOD alone,
+/// which the argument's own type states exactly — so the output's width
+/// is fully determined even though it is not eight characters.
+enum class ArgumentGranularity { Days, Seconds, Subsecond, CalendarDate, Other };
 
-ArgumentGranularity argumentGranularity(clang::QualType ArgType) {
+/// The fractional digits %S emits for a Period of Num/Den, per the two
+/// clauses quoted above, or std::nullopt when the Period is not
+/// sub-second at all.
+///
+/// Computed the way the clause states it rather than from a table of
+/// the named aliases: for each width w in [0, 18], the decimal
+/// 10^-w exactly represents every value of the duration exactly when
+/// Num * 10^w is divisible by Den (one tick, Num/Den seconds, lands on
+/// a whole multiple of 10^-w). The first such w is fractional_width;
+/// none in range gives 6. Milliseconds reach w = 3, microseconds 6,
+/// nanoseconds 9, and ratio<1,3> finds no w and takes the clause's own
+/// fallback of 6 — the table at time.tex:8496-8509 exactly.
+std::optional<int64_t> fractionalWidthFor(int64_t Num, int64_t Den) {
+  if (Num <= 0 || Den <= 0)
+    return std::nullopt;
+  // A Period of one second or coarser has no fraction to emit.
+  if (Num >= Den)
+    return std::nullopt;
+  __int128 Power = 1;
+  for (int64_t Width = 0; Width <= 18; ++Width) {
+    if ((static_cast<__int128>(Num) * Power) % Den == 0)
+      return Width;
+    Power *= 10;
+  }
+  return 6;
+}
+
+/// The granularity an argument's own type states, with the fractional
+/// digit count %S emits for it. FractionalWidth is meaningful only for
+/// Subsecond and is zero for every other granularity.
+struct ArgumentShape {
+  ArgumentGranularity Granularity;
+  int64_t FractionalWidth;
+};
+
+ArgumentShape argumentGranularity(clang::QualType ArgType) {
+  const ArgumentShape Unmodeled{ArgumentGranularity::Other, 0};
   clang::QualType Canonical = ArgType.getCanonicalType();
   const auto *Record = Canonical->getAsCXXRecordDecl();
   if (!Record)
-    return ArgumentGranularity::Other;
+    return Unmodeled;
   // `std::chrono::year_month_day` passed to `%F`: [time.cal.ymd]'s own
   // operator<< (time.tex:6758-6774) states its \effects AS
   // `format("{:%F}", ymd)` directly -- the standard's own canonical
@@ -244,58 +316,64 @@ ArgumentGranularity argumentGranularity(clang::QualType ArgType) {
   // year_month_day carries no template arguments to classify by.
   if (!clang::isa<clang::ClassTemplateSpecializationDecl>(Record) &&
       Record->getName() == "year_month_day" && isInStdChronoNamespace(Record))
-    return ArgumentGranularity::CalendarDate;
+    return {ArgumentGranularity::CalendarDate, 0};
   const auto *Specialization =
       clang::dyn_cast<clang::ClassTemplateSpecializationDecl>(Record);
   if (!Specialization || Record->getName() != "time_point" ||
       !isInStdChronoNamespace(Record))
-    return ArgumentGranularity::Other;
+    return Unmodeled;
   const clang::TemplateArgumentList &Args = Specialization->getTemplateArgs();
   if (Args.size() != 2 || Args[1].getKind() != clang::TemplateArgument::Type)
-    return ArgumentGranularity::Other;
+    return Unmodeled;
   const clang::CXXRecordDecl *DurationRecord =
       Args[1].getAsType().getCanonicalType()->getAsCXXRecordDecl();
   if (!DurationRecord || !isInStdChronoNamespace(DurationRecord) ||
       DurationRecord->getName() != "duration")
-    return ArgumentGranularity::Other;
+    return Unmodeled;
   const auto *DurationSpecialization =
       clang::dyn_cast<clang::ClassTemplateSpecializationDecl>(DurationRecord);
   if (!DurationSpecialization)
-    return ArgumentGranularity::Other;
+    return Unmodeled;
   const clang::TemplateArgumentList &DurationArgs =
       DurationSpecialization->getTemplateArgs();
   // duration<Rep, Period> -- days is duration<see below, ratio<86400>>,
   // seconds is duration<see below, ratio<1>> ([time.syn]'s own synopsis
   // aliases); reading the Period's own ratio num/den directly (rather
   // than the alias NAME, which the canonical type does not keep) is
-  // this unit's own recognizer, distinguishing exactly the two
-  // granularities it reads.
+  // this unit's own recognizer, distinguishing the granularities it
+  // reads.
   if (DurationArgs.size() != 2 ||
       DurationArgs[1].getKind() != clang::TemplateArgument::Type)
-    return ArgumentGranularity::Other;
+    return Unmodeled;
   const clang::CXXRecordDecl *PeriodRecord =
       DurationArgs[1].getAsType().getCanonicalType()->getAsCXXRecordDecl();
   if (!PeriodRecord)
-    return ArgumentGranularity::Other;
+    return Unmodeled;
   const auto *PeriodSpecialization =
       clang::dyn_cast<clang::ClassTemplateSpecializationDecl>(PeriodRecord);
   if (!PeriodSpecialization || PeriodRecord->getName() != "ratio")
-    return ArgumentGranularity::Other;
+    return Unmodeled;
   const clang::TemplateArgumentList &RatioArgs =
       PeriodSpecialization->getTemplateArgs();
   if (RatioArgs.size() < 1 ||
       RatioArgs[0].getKind() != clang::TemplateArgument::Integral)
-    return ArgumentGranularity::Other;
+    return Unmodeled;
   int64_t Num = RatioArgs[0].getAsIntegral().getExtValue();
   int64_t Den = 1;
   if (RatioArgs.size() >= 2 &&
       RatioArgs[1].getKind() == clang::TemplateArgument::Integral)
     Den = RatioArgs[1].getAsIntegral().getExtValue();
   if (Num == 86400 && Den == 1)
-    return ArgumentGranularity::Days; // days: ratio<86400>
+    return {ArgumentGranularity::Days, 0}; // days: ratio<86400>
   if (Num == 1 && Den == 1)
-    return ArgumentGranularity::Seconds; // seconds: ratio<1>
-  return ArgumentGranularity::Other;
+    return {ArgumentGranularity::Seconds, 0}; // seconds: ratio<1>
+  // A SUB-SECOND Period. %S emits a decimal fraction whose digit count
+  // the Period alone determines (the two clauses fractionalWidthFor's
+  // own doc quotes), so the output is a determined string of a known
+  // width rather than a shape this unit cannot state.
+  if (std::optional<int64_t> Width = fractionalWidthFor(Num, Den))
+    return {ArgumentGranularity::Subsecond, *Width};
+  return Unmodeled;
 }
 
 /// True when ArgType's own canonical record sits directly inside
@@ -377,21 +455,33 @@ void checkIsoDatetimeOutput(
   if (!Function->hasBody())
     return;
 
+  clang::ASTContext &Context = Function->getASTContext();
   FormatCallCollector Collector;
   Collector.TraverseStmt(Function->getBody());
 
   for (const FormatCallFound &Found : Collector.Found) {
     clang::SourceLocation Loc = Found.Call->getBeginLoc();
 
+    // The DISPATCH seam for one recognized std::format-for-chrono call.
+    // Both refusals below record into this span rather than printing a
+    // sentence no trace can localize: without it these positions carried
+    // no declined span at all and named no blocking construct.
+    SpanScope Span("iso-datetime-output", Found.Call);
+
     std::optional<ConversionForm> Form = recognizedFormatSpec(Found.FormatText);
     if (!Form) {
-      Report(Loc, "undetermined: iso-format-spec-not-modeled (the format "
-                   "string is not exactly one of \"{:%F}\", \"{:%T}\", "
-                   "\"{:%FT%T}\", \"{:%FT%TZ}\")");
+      Report(Loc, "undetermined: " +
+                      declineSpan(Context,
+                                  "iso-format-spec-not-modeled", Found.Call,
+                                  Found.Call->getArg(0),
+                                  "a format string that is not exactly one of "
+                                  "\"{:%F}\", \"{:%T}\", \"{:%FT%T}\", "
+                                  "\"{:%FT%TZ}\""));
       continue;
     }
 
-    ArgumentGranularity Granularity = argumentGranularity(Found.ArgumentType);
+    ArgumentShape Shape = argumentGranularity(Found.ArgumentType);
+    ArgumentGranularity Granularity = Shape.Granularity;
     // %T/%FT%T/%FT%TZ's own "time of day" reading (time.tex:10598-10601:
     // "if a flag refers to a 'time of day' ... then a specialization of
     // duration is interpreted as the time of day elapsed since
@@ -402,6 +492,13 @@ void checkIsoDatetimeOutput(
     // %F itself is restricted to the two calendar-shaped granularities
     // (sys_days, year_month_day) that carry no time-of-day component at
     // all to mis-state.
+    //
+    // A SUB-SECOND argument satisfies the %T family too: %S states its
+    // own decimal-fraction output for exactly that case
+    // (time.tex:10734-10738) and the digit count follows from the
+    // Period alone, so the result is a determined string of a known
+    // width. %F itself stays restricted to the two calendar-shaped
+    // granularities, which carry no time-of-day component to mis-state.
     bool ArgumentFits =
         (*Form == ConversionForm::F &&
          (Granularity == ArgumentGranularity::Days ||
@@ -409,13 +506,19 @@ void checkIsoDatetimeOutput(
         ((*Form == ConversionForm::T || *Form == ConversionForm::FT ||
           *Form == ConversionForm::FTZ) &&
          (Granularity == ArgumentGranularity::Seconds ||
-          Granularity == ArgumentGranularity::Days));
+          Granularity == ArgumentGranularity::Days ||
+          Granularity == ArgumentGranularity::Subsecond));
     if (!ArgumentFits) {
-      Report(Loc, "undetermined: iso-format-argument-type-not-modeled (the "
-                   "chrono argument's own duration granularity is not the "
-                   "one this format specifier requires -- sys_days or "
-                   "year_month_day for %F, sys_days or a seconds-precision "
-                   "sys_time for %T/%FT%T/%FT%TZ)");
+      Report(Loc, "undetermined: " +
+                      declineSpan(Context,
+                                  "iso-format-argument-type-not-modeled",
+                                  Found.Call, Found.Call->getArg(1),
+                                  "a chrono argument whose own duration "
+                                  "granularity is not the one this format "
+                                  "specifier requires -- sys_days or "
+                                  "year_month_day for %F, and sys_days or a "
+                                  "sys_time of seconds or finer for "
+                                  "%T/%FT%T/%FT%TZ"));
       continue;
     }
 
@@ -423,7 +526,7 @@ void checkIsoDatetimeOutput(
     // source itself carried in the Sort field for a downstream sink to
     // compile and ask seq-subset against (see this unit's own header
     // doc for why no set-wire sink is written here).
-    GrammarFact Fact = grammarFactFor(*Form);
+    GrammarFact Fact = grammarFactFor(*Form, Shape.FractionalWidth);
     recordRefinedWindow(Found.Call->getSourceRange(),
                         SignedWindow{Fact.Length, Fact.Length},
                         Fact.PatternSource);

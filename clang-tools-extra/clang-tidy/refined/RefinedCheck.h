@@ -11,6 +11,8 @@
 #define LLVM_CLANG_TOOLS_EXTRA_REFINED_REFINEDCHECK_H
 
 #include "../ClangTidyCheck.h"
+#include "DerivationTrace.h"
+#include <memory>
 #include <string>
 
 namespace clang::tidy::refined {
@@ -31,7 +33,13 @@ public:
         FactExportPath(Options.get("FactExportPath", "")),
         FactExportCalls(Options.get("FactExportCalls", "")),
         ProjectRoot(Options.get("ProjectRoot", "")),
-        Timing(Options.get("Timing", false)) {}
+        TraceVerdict(Options.get("TraceVerdict", "")),
+        Timing(Options.get("Timing", false)) {
+    if (!Options.get("Explain", "").empty())
+      this->configurationDiag(
+          "option 'refined-check.Explain' was renamed: use "
+          "'refined-check.TraceVerdict'");
+  }
 
   void registerMatchers(ast_matchers::MatchFinder *Finder) override;
   void check(const ast_matchers::MatchFinder::MatchResult &Result) override;
@@ -304,7 +312,21 @@ private:
   const std::string FactExportPath;
   const std::string FactExportCalls;
   const std::string ProjectRoot;
+
+  /// `refined-check.TraceVerdict: "<path>:<line>"` — when set, the whole TU
+  /// walk runs under an active derivation trace scoped to that line,
+  /// and the schema-valid trace JSON is written to stderr at end of
+  /// translation unit (packages/tests/DERIVATION-TRACE.md, "Entry
+  /// points"). Empty (the default) leaves the trace pointer null and
+  /// the walk unaffected — the gating is a null test, not a branch
+  /// through every seam.
+  const std::string TraceVerdict;
+
   const bool Timing;
+
+  /// The trace built under the TraceVerdict option, or null. Built on the
+  /// first match for the TU and emitted at end of translation unit.
+  std::unique_ptr<DerivationTrace> Trace;
 };
 
 } // namespace clang::tidy::refined

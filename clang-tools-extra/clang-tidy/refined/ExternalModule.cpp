@@ -613,6 +613,17 @@ void walkExternalCallsIn(
     // decline below.
     if (bodilessDeclaredReturnWindow(Context, Call))
       continue;
+    // A bodiless callee whose declared return carries its OWN
+    // rfl::Validator (`Age crossed_from_fact_bounded(int32_t);`) states
+    // a NARROWER set than the plain type range — the strongest declared
+    // fact a bodiless callee can carry. bodilessDeclaredReturnWindow
+    // deliberately declines it so DeclaredJudgment's Validator judges
+    // own the reading; that decline must not then fall through to
+    // "unmodeled", which says no model exists for a call whose contract
+    // is fully spelled at its declaration. declaredValidatorReturnWindow
+    // is the reader that answers it.
+    if (declaredValidatorReturnWindow(Context, Call))
+      continue;
 
     // A LambdaExpr argument at a std::function-typed parameter position
     // is a callback registration (register_slot's own shape) — the

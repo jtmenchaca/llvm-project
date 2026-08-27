@@ -1,4 +1,5 @@
 #include "IteratorInvalidation.h"
+#include "DerivationTrace.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/DeclCXX.h"
@@ -483,8 +484,25 @@ void reportUsesAgainstState(
               " was invalidated by the " + MutatorLabel + " above")
                  .str());
   } else if (State == IteratorState::ReallocationNotExcluded) {
-    for (const clang::DeclRefExpr *Ref : Collector.Uses)
-      Report(Ref->getLocation(), "undetermined: reallocation-not-excluded");
+    for (const clang::DeclRefExpr *Ref : Collector.Uses) {
+      // The DISPATCH seam for this reader's own answer about Ref,
+      // mirroring ChronoInstant.cpp's checkChronoInstants: opened per
+      // use rather than per function, since without a span open
+      // declineSpan writes onto no span at all — the Report below then
+      // reported an undetermined whose trace carried no declined span,
+      // a reported undetermined always naming a blocking construct
+      // that this span is where it gets written down.
+      SpanScope Span("iterator-invalidation", Ref);
+      Report(Ref->getLocation(),
+             "undetermined: " +
+                 projectedSentence(declineSpan(
+                     Ref->getDecl()->getASTContext(),
+                     "reallocation-not-excluded", Ref, Ref,
+                     "no window — " + SourceName.str() +
+                         "'s own mutation above does not exclude a "
+                         "reallocation that would invalidate this "
+                         "iterator")));
+    }
   }
 }
 

@@ -84,6 +84,15 @@ public:
     // take.
     if (isSmartPointerArrowResult(Member->getBase()))
       return true;
+    // `opt->field` on a std::optional is the same two-node shape, and
+    // the operator->() call's own result type is a raw pointer, so the
+    // pointer-type gate below admits it. OptionalNarrowing.cpp owns that
+    // read — it names opt directly and reports with std::optional's own
+    // presence wording — so collecting it here reports the identical
+    // dereference twice, once determined and once as this unit's generic
+    // aliasing decline over an opaque call result.
+    if (isOptionalArrowResult(Member->getBase()))
+      return true;
     // Only a pointer-typed base, or a base whose own record is one of
     // the three named smart-pointer templates, is this unit's
     // concern — the same type gate VisitArraySubscriptExpr already
@@ -134,9 +143,24 @@ public:
     if (Call->getNumArgs() != 1)
       return true;
     const clang::Expr *Receiver = Call->getArg(0);
-    if (!isSmartPointerRecord(
-            Receiver->IgnoreParenImpCasts()->getType()->getAsCXXRecordDecl()))
+    const clang::CXXRecordDecl *Record = Receiver->IgnoreParenImpCasts()
+                                             ->getType()
+                                             .getCanonicalType()
+                                             .getNonReferenceType()
+                                             ->getAsCXXRecordDecl();
+    if (!Record)
       return true;
+    // std::optional's own `*opt` is OptionalNarrowing.cpp's site, with
+    // its own presence wording — never collected here.
+    if (Record->getQualifiedNameAsString() == "std::optional")
+      return true;
+    // A smart pointer keeps this unit's own null verdict; every OTHER
+    // class receiver — a container iterator first among them — is read
+    // for the not-end premise [iterator.requirements.general] states,
+    // which Check.cpp answers alongside the arrow spelling of the same
+    // read. Collected rather than skipped: `*it` with no `it != end`
+    // guard is a decided defect, and leaving the site unvisited left
+    // that position with no answer at all.
     if (isRootedAtThis(Receiver))
       return true;
     if (isWeakPointerLockResult(Receiver))

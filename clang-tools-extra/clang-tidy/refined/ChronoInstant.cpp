@@ -1,5 +1,7 @@
 #include "ChronoInstant.h"
 #include "DeclNames.h"
+#include "DeclaredJudgment/Diagnose.h"
+#include "DerivationTrace.h"
 #include "RefinedWindows.h"
 #include "WindowNarrowing.h"
 #include "clang/AST/ASTContext.h"
@@ -82,7 +84,7 @@ bool isStdChronoInstanceCall(const clang::CXXMethodDecl *Method,
 
 struct Found {
   const clang::Expr *Expr;
-  enum class Kind { NowCall, DurationCount } Kind;
+  enum class Kind { NowCall, DurationCount, WeekdayEncoding } Kind;
 };
 
 class ChronoInstantCollector
@@ -110,6 +112,8 @@ public:
       const clang::CXXMethodDecl *Method = MemberCall->getMethodDecl();
       if (isStdChronoInstanceCall(Method, "count"))
         Found_.push_back({MemberCall, Found::Kind::DurationCount});
+      else if (isStdChronoInstanceCall(Method, "c_encoding"))
+        Found_.push_back({MemberCall, Found::Kind::WeekdayEncoding});
     }
     return true;
   }
@@ -130,6 +134,21 @@ void checkChronoInstants(
   Collector.TraverseStmt(Function->getBody());
 
   for (const Found &Item : Collector.Found_) {
+    // The DISPATCH seam for this reader's own answer about Item. The
+    // blocked arms below record their gate into this span; the
+    // determined arms record their window through recordRefinedWindow,
+    // as they already did.
+    //
+    // Opened per item rather than per function: without a span open,
+    // declineSpan writes onto no span at all (DerivationTrace's own
+    // current() never returns the root), so each of the three blocked
+    // arms below recorded NOTHING and the trace carried no declined
+    // span for a position this reader had in fact reported undetermined
+    // — the blank leaf the harvester records as "the trace carries no
+    // declined span". A reported undetermined always has a blocking
+    // construct; the span is where it is written down.
+    SpanScope Span("chrono-instant", Item.Expr);
+
     if (Item.Kind == Found::Kind::NowCall) {
       // [time.clock.system]p2/[time.clock.general]: `now()` reads the
       // live wall clock (or a live steady-clock tick) — no static
@@ -139,9 +158,56 @@ void checkChronoInstants(
       // it is a live read" (the standard leaves the exact instant
       // completely unspecified beyond "represents wall clock time").
       Report(Item.Expr->getBeginLoc(),
-             "undetermined: clock-read-is-live (system_clock::now() and "
-             "its sibling clocks return a live wall/steady-clock "
-             "instant no static window can pin)");
+             "undetermined: " +
+                 projectedSentence(declineSpan(
+                     Function->getASTContext(), "clock-read-is-live",
+                     Item.Expr, Item.Expr,
+                     "no window — system_clock::now() and its sibling "
+                     "clocks return a live wall/steady-clock instant no "
+                     "static window can pin")));
+      continue;
+    }
+
+    if (Item.Kind == Found::Kind::WeekdayEncoding) {
+      // `weekday::c_encoding()` — [time.cal.wd] (specifications/cpp/
+      // source/time.tex line 5100): "Returns: wd_", the exposition-only
+      // `unsigned char wd_` the class stores (line 4914). The accessor
+      // performs no transformation at all, so the value is exactly what
+      // that member holds, and the window is that member's own storage
+      // range.
+      //
+      // NOT [0, 6]. That interval is the WEEKDAY'S OWN `ok()` predicate
+      // (line 5128: "Returns: wd_ <= 6"), which is a question asked
+      // about a weekday, not an invariant every weekday satisfies: the
+      // constructor (line 4968) initializes wd_ with `wd == 7 ? 0 : wd`
+      // and clamps nothing, so `weekday{9}` holds 9 and its c_encoding()
+      // returns 9. Reading [0, 6] here would claim a bound the standard
+      // does not state, so the stored type's own range is what is read —
+      // an ordinary `ok()` guard, or a switch over the encoding, then
+      // narrows it exactly the way any other integer window narrows.
+      std::optional<SignedWindow> ResultWindow = signedIntegerWindow(
+          Function->getASTContext(), Item.Expr->getType());
+      if (!ResultWindow) {
+        Report(Item.Expr->getBeginLoc(),
+               "undetermined: " +
+                   projectedSentence(declineSpan(
+                       Function->getASTContext(),
+                       "chrono-weekday-encoding-rep-not-fixed-width",
+                       Item.Expr, Item.Expr,
+                       "no window — this weekday encoding's type is not a "
+                       "fixed-width integer type this unit reads a window "
+                       "for")));
+        continue;
+      }
+      // The span this item opened closes ANSWERED, carrying the window
+      // just recorded. Without this the determined arm returned with the
+      // span still unmarked, and a span that is neither answered nor
+      // declined-with-a-gate reads as a decline naming no construct at
+      // all — which is what the trace showed at every c_encoding
+      // position this arm in fact determined.
+      Span.answered(declared_judgment::windowSpelling(*ResultWindow));
+      recordRefinedWindow(Item.Expr->getSourceRange(), *ResultWindow,
+                          Item.Expr->getType().getAsString());
       continue;
     }
 
@@ -161,11 +227,20 @@ void checkChronoInstants(
       // duration's count(), e.g.) is outside this unit's determined
       // floor — named, not silently passed through.
       Report(Item.Expr->getBeginLoc(),
-             "undetermined: chrono-duration-rep-not-fixed-width (this "
-             "duration's rep is not a fixed-width signed integer type "
-             "this unit reads a window for)");
+             "undetermined: " +
+                 projectedSentence(declineSpan(
+                     Function->getASTContext(),
+                     "chrono-duration-rep-not-fixed-width", Item.Expr,
+                     Item.Expr,
+                     "no window — this duration's rep is not a fixed-width "
+                     "signed integer type this unit reads a window for")));
       continue;
     }
+    // The `.count()` arm closes its span ANSWERED for the same reason
+    // the c_encoding arm above does: this reader read the construct and
+    // states its window, so the span carries that window rather than
+    // closing unmarked.
+    Span.answered(declared_judgment::windowSpelling(*ResultWindow));
     recordRefinedWindow(Item.Expr->getSourceRange(), *ResultWindow,
                         Item.Expr->getType().getAsString());
   }

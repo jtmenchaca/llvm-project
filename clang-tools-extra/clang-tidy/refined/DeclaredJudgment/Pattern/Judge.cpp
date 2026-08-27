@@ -8,6 +8,7 @@
 #include "DeclaredJudgment/Numeric/Transfer.h"
 #include "DeclNames.h"
 #include "DeclaredRefinement.h"
+#include "DerivationTrace.h"
 #include "KernelSeam.h"
 #include "StringSets.h"
 #include "WindowNarrowing.h"
@@ -32,6 +33,17 @@ bool judgePatternSite(clang::ASTContext &Context, KernelSeam *Seam,
   }
   if (!Pattern)
     return false;
+
+  // The DISPATCH seam for the declared-pattern judgment, mirroring
+  // Numeric/Integer.cpp's own declared-numeric-judgment and
+  // Pattern/JudgeImage.cpp's own declared-pattern-judgment (opened again
+  // here, one level up, for the arms below that decline BEFORE ever
+  // reaching judgeStringImage — the final catch-all at this function's
+  // own end had no span open at all, so its declineSpan call wrote onto
+  // no span, and the position it named undetermined carried no declined
+  // span in the trace).
+  SpanScope Span("declared-pattern-judgment", Site.Value);
+
   clang::SourceLocation Loc = Site.Value->getBeginLoc();
 
   if (const auto *Member = clang::dyn_cast<clang::MemberExpr>(
@@ -170,18 +182,27 @@ bool judgePatternSite(clang::ASTContext &Context, KernelSeam *Seam,
     }
     if (std::optional<StringImage> Image =
             deriveStringImage(Context, Site.Value, Site))
-      return judgeStringImage(Seam, Site, *Pattern, *Image, Loc, Report);
+      return judgeStringImage(Context, Seam, Site, *Pattern, *Image, Loc,
+                              Report);
 
-    Report(Loc, "undetermined: declared-refinement-judgment-not-attempted (" +
-                    Site.TargetName +
-                    "'s flowing value is not a straight-line string "
-                    "literal — this unit judges an rfl::Pattern only "
-                    "against a literal flowing value)");
+    // Every arm above declined. Without a span the trace carried nothing
+    // at all for this position — it named neither the construct nor the
+    // premise, so the leaf read as "the trace carries no declined span"
+    // and the position pointed at no fix. The gate says which premise
+    // failed: no string reader derived an image for this flowing value.
+    Report(Loc, "undetermined: " +
+                    declineSpan(Context, "string-flowing-image-not-derived",
+                                Site.Value, Site.Value,
+                                "no string image — the flowing value is "
+                                "not a literal, a straight-line local "
+                                "whose initializer this unit reads, or a "
+                                "recognized string-producing call, so "
+                                "nothing states which strings it can be"));
     return true;
   }
 
   return judgeStringImage(
-      Seam, Site, *Pattern,
+      Context, Seam, Site, *Pattern,
       StringImage{Flowing->getString().str(), std::nullopt,
                   "\"" + Flowing->getString().str() + "\""},
       Loc, Report);

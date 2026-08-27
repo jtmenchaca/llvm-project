@@ -1,11 +1,13 @@
 #include "MathSuite.h"
 #include "DeclNames.h"
+#include "DerivationTrace.h"
 #include "FloatPremise.h"
 #include "KernelSeam.h"
 #include "WindowNarrowing.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/Expr.h"
+#include "clang/AST/ExprCXX.h"
 #include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/AST/Stmt.h"
 #include "clang/AST/Type.h"
@@ -257,9 +259,37 @@ std::optional<FloatWindow> transferAnswerWindow(const std::string &Raw) {
 /// function. isRecognizedMathName's own table is the actual gate
 /// against false positives (an unrelated same-named free function),
 /// the same trust isRecognizedMathName already carried before this fix.
+/// Because the recognition above is by NAME alone, four of the names in
+/// the table are also <chrono>'s own free functions: std::chrono::floor,
+/// ceil, round and abs are the duration/time_point casts
+/// ([time.duration.cast], [time.point.cast]), not the <cmath> roundings.
+/// `std::chrono::floor<std::chrono::days>(t)` therefore entered this
+/// suite as a "floor" call whose operand is a time_point — a value with
+/// no float window at all — and the suite reported
+/// math-operand-window-not-derived on a construct outside its domain,
+/// at a position ChronoDurationWindow.cpp's own remainder reading
+/// already answers.
+///
+/// The domain is stated by the RESULT: every derivation in this unit
+/// produces a FloatWindow over an arithmetic value, and the integer
+/// abs/min/max overloads are handed to the integer judgment by
+/// checkMathSuite's own first gate. A callee returning a class type —
+/// a duration, a time_point, or any other non-arithmetic result — is
+/// not a value this unit can window, so it is not this unit's call.
+bool returnsArithmeticValue(const clang::FunctionDecl *Callee) {
+  clang::QualType Result = Callee->getReturnType();
+  if (Result.isNull())
+    return false;
+  return Result.getNonReferenceType()
+      .getCanonicalType()
+      ->isArithmeticType();
+}
+
 const clang::FunctionDecl *stdFreeFunctionCallee(const clang::CallExpr *Call) {
   const clang::FunctionDecl *Callee = Call->getDirectCallee();
   if (!Callee || clang::isa<clang::CXXMethodDecl>(Callee))
+    return nullptr;
+  if (!returnsArithmeticValue(Callee))
     return nullptr;
   return Callee;
 }
@@ -937,9 +967,50 @@ void checkMathSuite(
     // float-window decline here would restate a question the integer
     // judge already answers.
     if (isLocalAbsName(Name) || isLocalMinMaxName(Name)) {
+      // An argument is integer either directly, or — for the
+      // initializer-list overload `std::max({a, b, c})` ([alg.min.max]
+      // takes an `initializer_list<T>`) — when every element of the list
+      // is. The list itself is a class type, so testing only the
+      // argument's own type read the braced spelling as non-integer and
+      // let the float judge answer a question the integer judge owns.
+      auto isIntegerOperand = [](const clang::Expr *Arg) {
+        const clang::Expr *Bare = Arg->IgnoreParenImpCasts();
+        if (Bare->getType()->isIntegerType())
+          return true;
+        // The braced list reaches its InitListExpr through the
+        // initializer_list construction wrapping ([dcl.init.list]).
+        const clang::Expr *Cursor = Bare;
+        for (int Steps = 0; Steps < 6; ++Steps) {
+          Cursor = Cursor->IgnoreParenImpCasts();
+          if (const auto *StdList =
+                  clang::dyn_cast<clang::CXXStdInitializerListExpr>(Cursor)) {
+            Cursor = StdList->getSubExpr();
+            continue;
+          }
+          if (const auto *Materialize =
+                  clang::dyn_cast<clang::MaterializeTemporaryExpr>(Cursor)) {
+            Cursor = Materialize->getSubExpr();
+            continue;
+          }
+          if (const auto *Cleanups =
+                  clang::dyn_cast<clang::ExprWithCleanups>(Cursor)) {
+            Cursor = Cleanups->getSubExpr();
+            continue;
+          }
+          break;
+        }
+        const auto *List = clang::dyn_cast<clang::InitListExpr>(
+            Cursor->IgnoreParenImpCasts());
+        if (!List || List->getNumInits() == 0)
+          return false;
+        for (const clang::Expr *Element : List->inits())
+          if (!Element->IgnoreParenImpCasts()->getType()->isIntegerType())
+            return false;
+        return true;
+      };
       bool AllIntegerArgs = !Site.Args.empty();
       for (const clang::Expr *Arg : Site.Args)
-        if (!Arg->IgnoreParenImpCasts()->getType()->isIntegerType())
+        if (!isIntegerOperand(Arg))
           AllIntegerArgs = false;
       if (AllIntegerArgs)
         continue;
@@ -955,6 +1026,13 @@ void checkMathSuite(
     // what the image reader already derives, and never to print a
     // determination, which is not an error and lands at a line no
     // marker designates.
+    // This suite is a DISPATCH seam like every other judging entry: the
+    // span carries the call it is deriving, and the readers beneath it
+    // record into it. Without one, a position blocked here produced a
+    // bare root — a trace naming no reader, no gate, and no operand, so
+    // the work item it stands for could not be read off the document.
+    SpanScope Span("math-call-window", Site.Call);
+
     std::optional<FloatImage> Image =
         mathCallImage(Context, Seam, Body, Site.Call, Site.EnclosingConditions);
     if (Image) {
@@ -963,30 +1041,66 @@ void checkMathSuite(
       if (!Image->AdmitsNaN)
         recordRefinedFloatWindow(Site.Call->getSourceRange(), Image->Window,
                                  "double");
+      // What the span records is what the image states: the k-ulp
+      // phrasing when the producer set one, "{NaN}" for a fully-decided
+      // NaN-only result, the finite interval otherwise.
+      if (Image->Spelling)
+        Span.answered(*Image->Spelling);
+      else if (Image->NaNOnly)
+        Span.answered("{NaN}");
+      else
+        Span.answered("[" + roundedDecimal(Image->Window.Lo, EndpointDigits) +
+                      ", " + roundedDecimal(Image->Window.Hi, EndpointDigits) +
+                      "]");
       continue;
     }
 
     if (Name == "hypot" && Site.Args.size() != 2) {
-      Report(Loc, "undetermined: math-operand-window-not-derived "
-                  "(std::hypot's 3-argument overload is not read by "
-                  "this unit)");
+      Report(Loc, "undetermined: " +
+                      declineSpan(Context, "math-overload-arity-not-read",
+                                  Site.Call, Site.Call,
+                                  "no window — std::hypot's 3-argument "
+                                  "overload is not read by this unit"));
       continue;
     }
     if (Name == "sqrt" && !targetIsIEEEBinary64Public(Context)) {
-      Report(Loc, "undetermined: ieee-premise-not-yet-read (is_iec559 "
-                  "does not hold for this target's double format)");
+      Report(Loc, "undetermined: " +
+                      declineSpan(Context, "ieee-premise-not-yet-read",
+                                  Site.Call, Site.Call,
+                                  "no window — is_iec559 does not hold for "
+                                  "this target's double format"));
       continue;
     }
     if (approximatedTransferOp(Name) || approximatedBinaryTransferOp(Name)) {
       if (!Seam || !Seam->IsLive()) {
-        Report(Loc, "undetermined: the kernel seam did not answer (the "
-                    "approximated-function bracket could not be asked)");
+        Report(Loc, "undetermined: " +
+                        declineSpan(Context, "kernel-seam-not-live", Site.Call,
+                                    Site.Call,
+                                    "no window — the approximated-function "
+                                    "bracket could not be asked"));
         continue;
       }
     }
-    Report(Loc, "undetermined: math-operand-window-not-derived (an "
-                "operand is not a literal, guarded parameter, or "
-                "straight-line local with a derivable finite window)");
+    // The operand the derivation stopped on: the first argument with no
+    // readable window of its own, which is the one to fix. A reader
+    // beneath this seam may have named a deeper gate on that operand;
+    // projectedSentence makes that deeper projection the printed
+    // sentence, and with no trace installed this site's own sentence
+    // stands.
+    const clang::Expr *Blocking = Site.Call;
+    for (const clang::Expr *Arg : Site.Args) {
+      if (!floatOperandWindow(Context, *Body, Arg, Site.EnclosingConditions)) {
+        Blocking = Arg;
+        break;
+      }
+    }
+    Report(Loc, "undetermined: " +
+                    projectedSentence(declineSpan(
+                        Context, "math-operand-window-not-derived", Site.Call,
+                        Blocking,
+                        "no window — an operand is not a literal, guarded "
+                        "parameter, or straight-line local with a derivable "
+                        "finite window")));
   }
 }
 

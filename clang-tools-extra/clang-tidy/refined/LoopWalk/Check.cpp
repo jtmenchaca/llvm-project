@@ -5,6 +5,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "LoopWalk.h"
+#include "DeclaredJudgment/Diagnose.h"
+#include "DerivationTrace.h"
 #include "KernelSeam.h"
 #include "LoopWalk/Accumulation.h"
 #include "LoopWalk/Bound.h"
@@ -49,6 +51,17 @@ void checkLoopWalk(
     if (!For)
       continue;
 
+    // The DISPATCH seam for this reader's own answer about this for-loop,
+    // mirroring ChronoInstant.cpp's checkChronoInstants: opened per loop
+    // rather than per function, since without a span open declineSpan
+    // writes onto no span at all — the two Reports below then reported
+    // an undetermined whose trace carried no declined span, a reported
+    // undetermined always naming a blocking construct that this span is
+    // where it gets written down. A ForStmt is a Stmt, not an Expr, so
+    // the span opens over its own source range directly rather than
+    // through the Expr-anchored constructor.
+    SpanScope Span("loop-walk", For->getBeginLoc(), For->getEndLoc());
+
     std::optional<CountedHead> Head = countedHeadOf(For);
     if (!Head) {
       // loop.3: a for-loop whose head this unit cannot read at all.
@@ -59,10 +72,45 @@ void checkLoopWalk(
       // member.
       if (!counterMatchesStatementWalkStepShape(For) &&
           aBodyWrittenLocalIsReadAfter(For->getBody(), Top, I + 1)) {
+        // declineSpan's SiteExpr/OperandExpr are Expr*, and this loop's
+        // own head is not a single expression this unit can name (the
+        // very defect this arm reports) — the loop's own condition
+        // expression, when present, is the closest in-bounds anchor;
+        // absent one (a head with no condition at all), the decline is
+        // recorded with no operand expression, the same "no operand,
+        // the site names itself" shape a self-refusing site takes.
+        const clang::Expr *ConditionAnchor = For->getCond();
         Report(For->getBeginLoc(),
-               "undetermined: loop-shape-not-walked (the loop's head is "
-               "not the canonical `for (T i = <literal>; i <op> <bound>; "
-               "++i)` form this unit reads)");
+               "undetermined: " +
+                   projectedSentence(declineSpan(
+                       Context, "loop-shape-not-walked", ConditionAnchor,
+                       ConditionAnchor,
+                       "the loop's head is not the canonical `for (T i = "
+                       "<literal>; i <op> <bound>; ++i)` form this unit "
+                       "reads")));
+      } else {
+        // No later top-level statement reads a local this loop's body
+        // writes — the SAME !Head refusal, but aBodyWrittenLocalIsReadAfter
+        // answered false rather than true, so the arm above never calls
+        // Report and the span above closed with no gate at all. The
+        // common case reaching here is a body that writes a class MEMBER
+        // (`arr_[I] = _str[I]` in rfl::internal::StringLiteral's own
+        // constructor) rather than a local VarDecl:
+        // WrittenLocalsCollector tracks VarDecls only, so a member write
+        // is invisible to it and Writes.Written comes back empty — this
+        // loop's own head stays unread and nothing downstream ever
+        // consumes its counter, so there is truly no report to make, but
+        // the trace still deserves the reason the walk stopped here.
+        const clang::Expr *ConditionAnchor = For->getCond();
+        declineSpan(Context, "loop-shape-not-walked-no-consumer",
+                    ConditionAnchor, ConditionAnchor,
+                    "the loop's head is not the canonical `for (T i = "
+                    "<literal>; i <op> <bound>; ++i)` form this unit "
+                    "reads, and its body writes no LOCAL (a VarDecl) that "
+                    "a later top-level statement reads — a member write "
+                    "such as `arr_[I] = _str[I]` is invisible to this "
+                    "consumption scan, so nothing downstream reports on "
+                    "it either");
       }
       continue;
     }
@@ -72,14 +120,40 @@ void checkLoopWalk(
     std::optional<SignedWindow> InBody =
         counterWindowInBody(Context, *Head, Body, For);
     if (InBody) {
+      Span.answered(declared_judgment::windowSpelling(*InBody));
       recordRefinedWindow(Head->Counter->getSourceRange(), *InBody,
                           Head->Counter->getType().getAsString());
     } else if (counterFlowsIntoConsumedLocal(For->getBody(), Head->Counter,
                                              Top, I + 1)) {
       Report(For->getBeginLoc(),
-             "undetermined: loop-guard-bound-not-derived (the loop's own "
-             "bound is not a fixed-width signed integer parameter or "
-             "literal with a derivable window)");
+             "undetermined: " +
+                 projectedSentence(declineSpan(
+                     Context, "loop-guard-bound-not-derived", Head->Bound,
+                     Head->Bound,
+                     "the loop's own bound is not a fixed-width signed "
+                     "integer parameter or literal with a derivable "
+                     "window")));
+    } else {
+      // The SAME loop.2 refusal — InBody came back std::nullopt, so the
+      // guard-narrowed counter window is not derived — but
+      // counterFlowsIntoConsumedLocal answered false, so the arm above
+      // never calls Report and the span stays declined with no gate.
+      // rfl::internal::StringLiteral's own `for (size_t I = 0; I < N;
+      // ++I) arr_[I] = _str[I];` is exactly this: N is the template's
+      // own non-type parameter, not a fixed-width signed integer
+      // ParmVarDecl or literal counterWindowInBody reads a window from,
+      // and the counter I only ever indexes two arrays — it is never
+      // assigned INTO a local that a later top-level statement reads —
+      // so there is truly nothing to report downstream, but the trace
+      // still deserves the reason this span's own derivation stopped.
+      declineSpan(Context, "loop-guard-bound-not-derived-no-consumer",
+                  Head->Bound, Head->Bound,
+                  "the loop's own bound is not a fixed-width signed "
+                  "integer parameter or literal with a derivable window, "
+                  "and the counter's own value never flows into a LOCAL "
+                  "a later top-level statement reads — it is read only to "
+                  "index, which this consumption scan does not treat as "
+                  "a use worth a report");
     }
 
     // loop.1: is Top[I-1] `T total = 0;` and does For's body read as

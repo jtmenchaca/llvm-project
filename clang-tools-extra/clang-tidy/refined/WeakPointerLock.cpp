@@ -1,5 +1,6 @@
 #include "WeakPointerLock.h"
 #include "DeclNames.h"
+#include "DerivationTrace.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/Expr.h"
@@ -166,11 +167,23 @@ private:
     if (GuardedInThen.contains(Var))
       return; // determined defined: no diagnostic
 
+    // The DISPATCH seam for this reader's own answer about this
+    // dereference, mirroring ChronoInstant.cpp's checkChronoInstants:
+    // opened per dereference rather than per function, since without a
+    // span open declineSpan writes onto no span at all — the Report
+    // below then reported an undetermined whose trace carried no
+    // declined span, a reported undetermined always naming a blocking
+    // construct that this span is where it gets written down.
+    SpanScope Span("weak-pointer-lock", Ref);
     Report(Loc,
-           "undetermined: weak-pointer-lock-result-unguarded (" +
-               Var->getName().str() +
-               " may be empty per [util.smartptr.weak]'s lock() "
-               "postcondition; no dominating if-guard excludes it)");
+           "undetermined: " +
+               projectedSentence(declineSpan(
+                   Ref->getDecl()->getASTContext(),
+                   "weak-pointer-lock-result-unguarded", Ref, Ref,
+                   "no window — " + Var->getName().str() +
+                       " may be empty per [util.smartptr.weak]'s lock() "
+                       "postcondition; no dominating if-guard excludes "
+                       "it")));
   }
 
   const std::function<void(clang::SourceLocation, llvm::StringRef)> &Report;

@@ -24,104 +24,30 @@ bool thenAlwaysReturns(const clang::Stmt *Then) {
   return false;
 }
 
-/// The negated opcode for the four ordering comparisons — `<` negates
-/// to `>=`, `<=` to `>`, `>` to `<=`, `>=` to `<`. `==`/`!=` have no
-/// entry here: an early-return `if (Param == literal) { return ...;
-/// }`'s fall-through proves Param != literal, a POINT exclusion rather
-/// than a bound applyComparisonBound's table can state (that shape is
-/// GuardedDivide.cpp's/Remainder.cpp's own isEqualsZeroGuard territory,
-/// read separately by the callers that already own a zero-exclusion
-/// question — this reader stays scoped to the ordering bounds
-/// applyComparisonBound already knows).
-std::optional<clang::BinaryOperatorKind>
-negatedOrderingOpcode(clang::BinaryOperatorKind Op) {
-  switch (Op) {
-  case clang::BO_LT: return clang::BO_GE;
-  case clang::BO_LE: return clang::BO_GT;
-  case clang::BO_GT: return clang::BO_LE;
-  case clang::BO_GE: return clang::BO_LT;
-  default: return std::nullopt;
-  }
-}
-
-/// One early-return guard `if (Param <op> literal) { return ...; }`'s
-/// own contribution to Param's fall-through window: the bound its
-/// NEGATED condition proves true, read through the SAME
-/// applyComparisonBound table StatementWalk.cpp's own loop-exit reading
-/// already uses for this exact negation (a guard's condition reading
-/// FALSE on the continuation is the same fact as its negation reading
-/// TRUE). Declines (returns false, leaving Window untouched) for `==`/
-/// `!=` and for a condition not shaped as `Param <op> literal` at all
-/// — applyComparisonBound's own normalize-then-switch handles the
-/// mirrored-spelling case (`literal <op> Param`) once handed the
-/// negated opcode, so this only needs to negate the opcode before
-/// delegating, not re-read the operand positions itself.
+/// One early-return guard `if (<cond>) { return ...; }`'s own
+/// contribution to Param's fall-through window. Past the return, the
+/// guard's condition is FALSE — which is exactly the question
+/// narrowWindowByConditionFalse answers, so that one reader is asked
+/// rather than a second, narrower negation being spelled here.
+///
+/// This used to negate a single `Param <op> literal` comparison by hand
+/// through its own opcode table, and so read NOTHING from any condition
+/// with structure: `if (x < 0 || x > 100) { return ...; }` is a
+/// BO_LOr, which had no entry in that table, so the whole guard
+/// narrowed nothing and x fell through at its full declared range —
+/// D1.guard's own `guarded_walked_inside`, whose fall-through window
+/// the disjunction states as [0, 100]. narrowWindowByConditionFalse
+/// already carries De Morgan over `||` ([expr.log.or]: the disjunction
+/// is false exactly when BOTH disjuncts are), `!`-inversion, the bare-
+/// parameter truthiness reading, and applyComparisonBound's own
+/// complemented table (which states `==`'s negation as the `!=`
+/// exclusion the old table had to decline). Its own filterExactToWindow
+/// keeps a scatter an earlier top-level guard proved in sync with each
+/// bound applied here.
 bool applyEarlyReturnFallThroughBound(const clang::Expr *Cond,
-                                      const clang::ParmVarDecl *Param,
+                                      const clang::VarDecl *Param,
                                       SignedWindow &Window) {
-  const auto *Bin =
-      clang::dyn_cast<clang::BinaryOperator>(Cond->IgnoreParenImpCasts());
-  if (!Bin)
-    return false;
-  std::optional<clang::BinaryOperatorKind> Negated =
-      negatedOrderingOpcode(Bin->getOpcode());
-  if (!Negated)
-    return false;
-
-  // Build the negated comparison's own LHS/RHS reading by delegating to
-  // applyComparisonBound with a temporary BinaryOperator is not
-  // possible without constructing a new AST node, so the same
-  // normalize-then-switch applyComparisonBound performs is inlined
-  // here directly against the negated opcode — the identical shape,
-  // just without a real Expr for the negated comparison to hand off.
-  const clang::Expr *LHS = Bin->getLHS();
-  const clang::Expr *RHS = Bin->getRHS();
-  clang::BinaryOperatorKind Op = *Negated;
-  std::optional<int64_t> Bound;
-  if (signedParam(LHS) == Param) {
-    Bound = integerLiteralValue(RHS);
-  } else if (signedParam(RHS) == Param) {
-    Bound = integerLiteralValue(LHS);
-    switch (Op) {
-    case clang::BO_LT: Op = clang::BO_GT; break;
-    case clang::BO_LE: Op = clang::BO_GE; break;
-    case clang::BO_GT: Op = clang::BO_LT; break;
-    case clang::BO_GE: Op = clang::BO_LE; break;
-    default: break;
-    }
-  }
-  if (!Bound)
-    return false;
-
-  bool Narrowed = false;
-  switch (Op) {
-  case clang::BO_GT:
-    Window.Lo = std::max(Window.Lo, *Bound + 1);
-    Narrowed = true;
-    break;
-  case clang::BO_GE:
-    Window.Lo = std::max(Window.Lo, *Bound);
-    Narrowed = true;
-    break;
-  case clang::BO_LT:
-    Window.Hi = std::min(Window.Hi, *Bound - 1);
-    Narrowed = true;
-    break;
-  case clang::BO_LE:
-    Window.Hi = std::min(Window.Hi, *Bound);
-    Narrowed = true;
-    break;
-  default:
-    break;
-  }
-  if (!Narrowed)
-    return false;
-  // A prior top-level guard (this same statement-list walk's own
-  // THEN-branch enclosure, earlier in the loop) may have already set
-  // Window.Exact via a membership guard — this bound narrows the same
-  // running Window, so Exact stays in sync with it here too.
-  filterExactToWindow(Window);
-  return true;
+  return narrowWindowByConditionFalse(Cond, Param, Window);
 }
 
 /// True when Use sits textually inside Cond's own source range — the
@@ -152,7 +78,7 @@ bool conditionContainsUse(const clang::Expr *Cond, clang::SourceRange UseRange) 
 /// past it is unconditionally dominated, mirroring
 /// narrowOperandByCondition's own decline shape for a non-`&&` node.
 void narrowByLeftConjunctsOfUse(const clang::Expr *Cond,
-                                const clang::ParmVarDecl *Param,
+                                const clang::VarDecl *Param,
                                 clang::SourceRange UseRange,
                                 SignedWindow &Window) {
   const auto *Bin =
@@ -180,9 +106,9 @@ void narrowByLeftConjunctsOfUse(const clang::Expr *Cond,
 } // namespace
 
 std::optional<SignedWindow>
-guardedParamWindowAtUse(const clang::ParmVarDecl &Param,
-                         const clang::CompoundStmt &Body,
-                         clang::SourceLocation Use) {
+guardedVariableWindowAtUse(const clang::VarDecl &Param,
+                           const clang::CompoundStmt &Body,
+                           clang::SourceLocation Use) {
   clang::ASTContext &Context = Param.getASTContext();
   std::optional<SignedWindow> Declared =
       signedIntegerWindow(Context, Param.getType());
@@ -230,8 +156,11 @@ guardedParamWindowAtUse(const clang::ParmVarDecl &Param,
 
     // EARLY-RETURN guard: a top-level `if (...) { return ...; }` with
     // no `else`, sitting entirely before Use — LoopWalk.cpp's own
-    // dominatingLowerBoundGuard scope, generalized here to the full
-    // two-sided bound applyEarlyReturnFallThroughBound reads.
+    // dominatingLowerBoundGuard scope, generalized here to every bound
+    // the guard's own NEGATION states, which is what
+    // applyEarlyReturnFallThroughBound asks
+    // narrowWindowByConditionFalse for (a disjunction, a `!`, a
+    // conjunction of comparisons, or one bare comparison alike).
     if (!If->getElse() && thenAlwaysReturns(If->getThen()) &&
         precedesUse(If)) {
       applyEarlyReturnFallThroughBound(If->getCond(), &Param, Window);
@@ -239,6 +168,16 @@ guardedParamWindowAtUse(const clang::ParmVarDecl &Param,
   }
 
   return Window;
+}
+
+std::optional<SignedWindow>
+guardedParamWindowAtUse(const clang::ParmVarDecl &Param,
+                         const clang::CompoundStmt &Body,
+                         clang::SourceLocation Use) {
+  // A parameter IS a VarDecl; every narrowing above reads the decl
+  // through the VarDecl-keyed narrowWindowByCondition already, so the
+  // parameter and local readings are one function with two names.
+  return guardedVariableWindowAtUse(Param, Body, Use);
 }
 
 } // namespace clang::tidy::refined

@@ -1,4 +1,5 @@
 #include "KernelSeam.h"
+#include "DerivationTrace.h"
 
 #include <atomic>
 #include <chrono>
@@ -272,15 +273,26 @@ bool KernelSeam::PingOwnerThread() {
   return TheImpl->IsLive();
 }
 
+// The ONE ask chokepoint. Every kernel question in this adapter passes
+// through Ask1/Ask2, so recording the wire text here gives the trace a
+// `kernel.<op>` child span under whichever reader asked, and no reader
+// carries ask-recording code of its own (DERIVATION-TRACE.md, "Kernel-
+// ask spans"). Off, recordKernelAsk is one null test.
 std::optional<std::string> KernelSeam::Ask1(const std::string &Symbol,
                                              const std::string &Input) {
-  return TheImpl->Ask1(Symbol, Input);
+  std::optional<std::string> Answer = TheImpl->Ask1(Symbol, Input);
+  recordKernelAsk(Symbol, Input, Answer);
+  return Answer;
 }
 
 std::optional<std::string> KernelSeam::Ask2(const std::string &Symbol,
                                              const std::string &First,
                                              const std::string &Second) {
-  return TheImpl->Ask2(Symbol, First, Second);
+  std::optional<std::string> Answer = TheImpl->Ask2(Symbol, First, Second);
+  // A two-argument question's wire text is both arguments, in the order
+  // the kernel receives them, separated so each side reads whole.
+  recordKernelAsk(Symbol, First + ", " + Second, Answer);
+  return Answer;
 }
 
 uint64_t KernelSeam::TotalAskNanos() {

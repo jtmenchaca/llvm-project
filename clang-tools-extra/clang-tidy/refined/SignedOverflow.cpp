@@ -1,10 +1,13 @@
 #include "SignedOverflow.h"
+#include "DeclaredJudgment/Diagnose.h"
+#include "DerivationTrace.h"
 #include "RefinedWindows.h"
 #include "RelationalFacts.h"
 #include "WindowNarrowing.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/Expr.h"
+#include "clang/AST/ExprCXX.h"
 #include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/AST/Stmt.h"
 #include "clang/AST/Type.h"
@@ -12,6 +15,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace clang::tidy::refined {
@@ -82,11 +86,14 @@ bool isCallSiteVisibleEverywhere(const clang::FunctionDecl *Function) {
 /// instead of a conditional branch. Declines (returns std::nullopt)
 /// unless isCallSiteVisibleEverywhere confirms this TU sees every
 /// possible caller, unless at least one call site exists, and unless
-/// EVERY found call site's own argument at Param's position is itself
-/// a plain integer literal (the one shape this reader states rather
-/// than approximates — a non-literal argument's own window would need
-/// this same caller's context threaded through again, an unbounded
-/// recursion this reader does not attempt).
+/// EVERY found call site's own argument at Param's position reads a
+/// window: a plain integer literal, an omitted argument's own default
+/// expression ([dcl.fct.default]), or a variable whose window the
+/// guards of ITS OWN enclosing caller state (guardedVariableWindowAtUse
+/// against that caller's body). A call whose argument is a compound
+/// expression or a nested call — including a recursive callee's own
+/// `f(n - 1)` — declines the whole reader rather than contributing a
+/// widened guess.
 std::optional<SignedWindow> callerJoinedParamWindow(
     const clang::ParmVarDecl &Param) {
   const auto *Function =
@@ -96,11 +103,32 @@ std::optional<SignedWindow> callerJoinedParamWindow(
   unsigned Index = Param.getFunctionScopeIndex();
   clang::ASTContext &Context = Param.getASTContext();
 
+  // Each call site sits inside its OWN caller's body, and the argument's
+  // window is whatever that caller's guards prove there — `bump(x)`
+  // under `if (x == 150)` passes {150}, not int32_t's full range. The
+  // earlier reading accepted a plain integer literal only, so every A10
+  // call site (which passes a GUARDED PARAMETER, the shape the whole
+  // table is built on) declined and the callee's own `x + 1` read as a
+  // full-range sum that of course escapes. Walking the enclosing
+  // FunctionDecl gives the body guardedVariableWindowAtUse needs, which
+  // is the same reader the callee-side operand path already uses.
   class CallSiteCollector
       : public clang::RecursiveASTVisitor<CallSiteCollector> {
   public:
-    CallSiteCollector(const clang::FunctionDecl &Callee, unsigned Index)
-        : Callee(Callee), Index(Index) {}
+    CallSiteCollector(clang::ASTContext &Context,
+                      const clang::FunctionDecl &Callee, unsigned Index)
+        : Context(Context), Callee(Callee), Index(Index) {}
+
+    bool TraverseFunctionDecl(clang::FunctionDecl *Function) {
+      const clang::FunctionDecl *Previous = EnclosingCaller;
+      EnclosingCaller = Function;
+      bool Continue =
+          clang::RecursiveASTVisitor<CallSiteCollector>::TraverseFunctionDecl(
+              Function);
+      EnclosingCaller = Previous;
+      return Continue;
+    }
+
     bool VisitCallExpr(clang::CallExpr *Call) {
       const clang::FunctionDecl *Direct = Call->getDirectCallee();
       if (!Direct || Direct->getCanonicalDecl() != Callee.getCanonicalDecl())
@@ -109,32 +137,63 @@ std::optional<SignedWindow> callerJoinedParamWindow(
         Ok = false;
         return false;
       }
-      std::optional<int64_t> Literal = integerLiteralValue(
-          Call->getArg(Index)->IgnoreParenImpCasts());
-      if (!Literal) {
+      const clang::Expr *Arg = Call->getArg(Index)->IgnoreParenImpCasts();
+      // An omitted argument arrives as CXXDefaultArgExpr wrapping the
+      // parameter's own default expression ([dcl.fct.default]);
+      // IgnoreParenImpCasts does not peel it.
+      if (const auto *DefaultArg =
+              clang::dyn_cast<clang::CXXDefaultArgExpr>(Arg))
+        Arg = DefaultArg->getExpr()->IgnoreParenImpCasts();
+
+      std::optional<SignedWindow> ArgWindow;
+      if (std::optional<int64_t> Literal = integerLiteralValue(Arg)) {
+        ArgWindow = SignedWindow{*Literal, *Literal};
+      } else if (const auto *CallerBody =
+                     EnclosingCaller
+                         ? clang::dyn_cast_or_null<clang::CompoundStmt>(
+                               EnclosingCaller->getBody())
+                         : nullptr) {
+        if (const auto *Ref = clang::dyn_cast<clang::DeclRefExpr>(Arg)) {
+          if (const auto *Var =
+                  clang::dyn_cast<clang::VarDecl>(Ref->getDecl())) {
+            ArgWindow = guardedVariableWindowAtUse(*Var, *CallerBody,
+                                                   Arg->getExprLoc());
+            if (ArgWindow) {
+              // An UNGUARDED argument states nothing narrower than the
+              // callee parameter's own declared range, so joining it
+              // would be the identity — but it also must not be mistaken
+              // for a narrowing fact. Keep it; the hull below is sound
+              // either way.
+            }
+          }
+        }
+      }
+      if (!ArgWindow) {
         Ok = false;
         return false;
       }
-      Arguments.push_back(*Literal);
+      Arguments.push_back(*ArgWindow);
       return true;
     }
+
+    clang::ASTContext &Context;
     const clang::FunctionDecl &Callee;
     unsigned Index;
-    std::vector<int64_t> Arguments;
+    const clang::FunctionDecl *EnclosingCaller = nullptr;
+    std::vector<SignedWindow> Arguments;
     bool Ok = true;
   };
 
-  CallSiteCollector Collector(*Function, Index);
+  CallSiteCollector Collector(Context, *Function, Index);
   Collector.TraverseDecl(Context.getTranslationUnitDecl());
   if (!Collector.Ok || Collector.Arguments.empty())
     return std::nullopt;
-  int64_t Lo = Collector.Arguments.front();
-  int64_t Hi = Collector.Arguments.front();
-  for (int64_t Value : Collector.Arguments) {
-    Lo = std::min(Lo, Value);
-    Hi = std::max(Hi, Value);
+  SignedWindow Hull = Collector.Arguments.front();
+  for (const SignedWindow &Window : Collector.Arguments) {
+    Hull.Lo = std::min(Hull.Lo, Window.Lo);
+    Hull.Hi = std::max(Hull.Hi, Window.Hi);
   }
-  return SignedWindow{Lo, Hi};
+  return Hull;
 }
 
 /// One operand's window, read by trying an integer LITERAL first (its
@@ -409,6 +468,15 @@ void checkSignedOverflows(
   Collector.TraverseStmt(Function->getBody());
 
   for (const AdditionCollector::Found &Found : Collector.Additions) {
+    // The DISPATCH seam for this reader's own answer about Found's
+    // addition. Opened per addition rather than per function, mirroring
+    // ChronoInstant.cpp's checkChronoInstants: without a span open,
+    // declineSpan writes onto no span at all, so the Report below
+    // recorded an undetermined whose trace carried no declined span —
+    // a reported undetermined always has a blocking construct, and this
+    // span is where it is written down.
+    SpanScope Span("signed-overflow", Found.Addition);
+
     SignedWindow Derived = derivedSumWindow(Found.LHSWindow, Found.RHSWindow);
     if (fitsInsideResultWindow(Derived, Found.ResultWindow)) {
       // The sum's derived window is the determined fact: the addition
@@ -416,6 +484,7 @@ void checkSignedOverflows(
       // the plain result type window whenever the operands' windows
       // are themselves narrower than their full types — Derived is
       // that tighter interval, exactly representable as a SignedWindow.
+      Span.answered(declared_judgment::windowSpelling(Derived));
       recordRefinedWindow(Found.Addition->getSourceRange(), Derived,
                           Found.Addition->getType().getAsString());
       continue;
@@ -439,6 +508,7 @@ void checkSignedOverflows(
             Found.Addition, Found.EnclosingConditions, Facts)) {
       SignedWindow Tightened{Derived.Lo, *TighterHi};
       if (fitsInsideResultWindow(Tightened, Found.ResultWindow)) {
+        Span.answered(declared_judgment::windowSpelling(Tightened));
         recordRefinedWindow(Found.Addition->getSourceRange(), Tightened,
                             Found.Addition->getType().getAsString());
         continue;
@@ -465,6 +535,7 @@ void checkSignedOverflows(
     }
     if (NarrowedBySumGuard &&
         fitsInsideResultWindow(SumGuardWindow, Found.ResultWindow)) {
+      Span.answered(declared_judgment::windowSpelling(SumGuardWindow));
       recordRefinedWindow(Found.Addition->getSourceRange(), SumGuardWindow,
                           Found.Addition->getType().getAsString());
       continue;
@@ -472,8 +543,12 @@ void checkSignedOverflows(
 
     clang::SourceLocation Loc = Found.Addition->getBeginLoc();
     Report(Loc,
-           "undetermined: signed-overflow-on-addition (the operands' "
-           "windows admit a sum outside the result type's window)");
+           "undetermined: " +
+               projectedSentence(declineSpan(
+                   Function->getASTContext(), "signed-overflow-on-addition",
+                   Found.Addition, Found.Addition,
+                   "the operands' windows admit a sum outside the result "
+                   "type's window")));
   }
 }
 

@@ -1,5 +1,7 @@
 #include "DeclaredJudgment/FlowFacts/FunctionIdentity.h"
+#include "DeclaredJudgment/FlowFacts/SingleAssignment.h"
 #include "clang/AST/Expr.h"
+#include "clang/AST/Stmt.h"
 #include "llvm/Support/Casting.h"
 #include <functional>
 
@@ -57,6 +59,31 @@ guardedFunctionIdentity(const clang::ValueDecl *Callee,
       return Found;
   }
   return nullptr;
+}
+
+const clang::FunctionDecl *
+initializedFunctionIdentity(const clang::ValueDecl *Callee,
+                            const clang::CompoundStmt *Body) {
+  const auto *Var = clang::dyn_cast_or_null<clang::VarDecl>(Callee);
+  if (!Var || !Var->isLocalVarDecl() || !Var->hasInit() || !Body)
+    return nullptr;
+  // The initializer must be the local's ONE value for its whole
+  // lifetime; a reassigned pointer names a different body later and
+  // this reader states nothing about it.
+  if (!isSingleAssignmentLocal(*Var, *Body))
+    return nullptr;
+  // `int32_t (*f)(int32_t) = identity;` reaches the FunctionDecl
+  // through a function-to-pointer conversion ([conv.func]), which
+  // IgnoreParenImpCasts peels, plus a possible explicit `&`.
+  const clang::Expr *Init = Var->getInit()->IgnoreParenImpCasts();
+  if (const auto *Unary = clang::dyn_cast<clang::UnaryOperator>(Init))
+    if (Unary->getOpcode() == clang::UO_AddrOf)
+      Init = Unary->getSubExpr()->IgnoreParenImpCasts();
+  const auto *Ref = clang::dyn_cast<clang::DeclRefExpr>(Init);
+  if (!Ref)
+    return nullptr;
+  const auto *Fn = clang::dyn_cast<clang::FunctionDecl>(Ref->getDecl());
+  return (Fn && Fn->hasBody()) ? Fn : nullptr;
 }
 
 } // namespace declared_judgment

@@ -1,4 +1,5 @@
 #include "UninitializedRead.h"
+#include "DerivationTrace.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/Expr.h"
@@ -755,10 +756,24 @@ void checkUninitializedReads(
         // a construct this unit does not otherwise read).
         if (const clang::DeclRefExpr *Read =
                 firstPreAssignmentRead(*Body, *Var)) {
-          std::string Message = std::string("undetermined: "
-                                            "uninitialized-read-") +
-                                Declined + "-not-derived";
-          Report(Read->getLocation(), Message);
+          // The DISPATCH seam for this reader's own answer about Read,
+          // mirroring ChronoInstant.cpp's checkChronoInstants: opened at
+          // the READ itself, not at Var's own declaration — without a
+          // span open, declineSpan writes onto no span at all, and
+          // DerivationTrace::open's own root-level line-scope gate
+          // (touchesRequestedLine) refuses a span that does not touch
+          // the traced line, which Var's declaration line never does
+          // for a read reported further down the same function.
+          SpanScope Span("uninitialized-read", Read);
+          std::string Gate =
+              std::string("uninitialized-read-") + Declined + "-not-derived";
+          Report(Read->getLocation(),
+                 "undetermined: " +
+                     projectedSentence(declineSpan(
+                         Function->getASTContext(), Gate, Read, Read,
+                         "no window — " + Var->getNameAsString() +
+                             " is a " + std::string(Declined) +
+                             " read before any assignment")));
         }
         continue;
       }
@@ -766,8 +781,16 @@ void checkUninitializedReads(
       if (isAddressTakenAnywhere(*Body, *Var)) {
         if (const clang::DeclRefExpr *Read =
                 firstPreAssignmentRead(*Body, *Var)) {
+          SpanScope Span("uninitialized-read", Read);
           Report(Read->getLocation(),
-                "undetermined: uninitialized-read-address-taken-not-derived");
+                 "undetermined: " +
+                     projectedSentence(declineSpan(
+                         Function->getASTContext(),
+                         "uninitialized-read-address-taken-not-derived",
+                         Read, Read,
+                         "no window — " + Var->getNameAsString() +
+                             "'s address is taken, so no straight-line "
+                             "read derives it")));
         }
         continue;
       }

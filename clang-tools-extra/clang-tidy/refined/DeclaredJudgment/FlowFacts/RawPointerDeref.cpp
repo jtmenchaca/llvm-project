@@ -70,31 +70,6 @@ bool applyRawDerefComparisonBound(const clang::Expr *Cond,
   }
 }
 
-bool guardExcludesNullRawPointer(const clang::Expr *Cond,
-                                 const clang::ValueDecl *P) {
-  Cond = Cond->IgnoreParenImpCasts();
-  const auto *Ref = clang::dyn_cast<clang::DeclRefExpr>(Cond);
-  if (Ref && Ref->getDecl() == P)
-    return true;
-  const auto *Bin = clang::dyn_cast<clang::BinaryOperator>(Cond);
-  if (Bin && Bin->getOpcode() == clang::BO_NE) {
-    const clang::Expr *LHS = Bin->getLHS()->IgnoreParenImpCasts();
-    const clang::Expr *RHS = Bin->getRHS()->IgnoreParenImpCasts();
-    const auto *LRef = clang::dyn_cast<clang::DeclRefExpr>(LHS);
-    const auto *RRef = clang::dyn_cast<clang::DeclRefExpr>(RHS);
-    if (LRef && LRef->getDecl() == P &&
-        clang::isa<clang::CXXNullPtrLiteralExpr>(RHS))
-      return true;
-    if (RRef && RRef->getDecl() == P &&
-        clang::isa<clang::CXXNullPtrLiteralExpr>(LHS))
-      return true;
-  }
-  if (Bin && Bin->getOpcode() == clang::BO_LAnd)
-    return guardExcludesNullRawPointer(Bin->getLHS(), P) ||
-           guardExcludesNullRawPointer(Bin->getRHS(), P);
-  return false;
-}
-
 } // namespace
 
 bool isRawPointerDerefExpr(const clang::Expr *E) {
@@ -117,12 +92,16 @@ rawPointerDerefWindow(clang::ASTContext &Context, const clang::ValueDecl *P,
       signedIntegerWindow(Context, PointeeType);
   if (!Window)
     return std::nullopt;
-  bool NullExcluded = false;
-  for (const GuardFact &Fact : EnclosingConditions)
-    if (Fact.Truth && guardExcludesNullRawPointer(Fact.Cond, P))
-      NullExcluded = true;
-  if (!NullExcluded)
-    return std::nullopt;
+  // Whether P may be null at this read is NOT this reader's question:
+  // NullDereference.cpp owns it and reports at this same position when
+  // no guard proves non-null. This reader answers only what values the
+  // POINTEE can hold, which the pointee type states on its own
+  // ([basic.fundamental]) whatever P points at. Returning nothing here
+  // when no null guard is present spelled ignorance as an absent
+  // window, and sent every `int32_t* p = &x; if (*p >= 0 && *p <= 150)`
+  // — where no null guard is needed because `&x` is never null
+  // ([expr.unary.op]) — to "window could not be derived" with the band
+  // guard sitting right there.
   std::function<void(const clang::Expr *)> Fold =
       [&](const clang::Expr *E) {
         const auto *B =

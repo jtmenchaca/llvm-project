@@ -1,4 +1,6 @@
 #include "PairConstructionWindow.h"
+#include "DeclaredJudgment/Diagnose.h"
+#include "DerivationTrace.h"
 #include "RefinedWindows.h"
 #include "WindowNarrowing.h"
 #include "clang/AST/ASTContext.h"
@@ -346,25 +348,44 @@ void checkPairConstructionWindows(
   Collector.TraverseStmt(const_cast<clang::Stmt *>(Function->getBody()));
 
   for (const MemberRead &Read : Collector.Reads) {
+    // The DISPATCH seam for this reader's own answer about Read,
+    // mirroring ChronoInstant.cpp's checkChronoInstants: opened per
+    // member read rather than per function, since without a span open
+    // declineSpan writes onto no span at all — the Reports below then
+    // reported an undetermined whose trace carried no declined span, a
+    // reported undetermined always naming a blocking construct that
+    // this span is where it gets written down.
+    SpanScope Span("pair-construction", Read.Member);
     clang::SourceLocation Loc = Read.Member->getBeginLoc();
 
     std::optional<std::pair<int64_t, int64_t>> Args =
         pairLiteralArgsOf(*Read.PairVar);
     if (!Args) {
-      Report(Loc, "undetermined: pair-construction-not-derived (the "
-                  "pair's own declaration is not a two-literal-argument "
-                  "construction)");
+      Report(Loc,
+             "undetermined: " +
+                 projectedSentence(declineSpan(
+                     Context, "pair-construction-not-derived", Read.Member,
+                     Read.Member,
+                     "the pair's own declaration is not a "
+                     "two-literal-argument construction")));
       continue;
     }
 
     clang::QualType MemberType = Read.Member->getType();
     if (!signedIntegerWindow(Context, MemberType)) {
-      Report(Loc, "undetermined: pair-element-not-integer-window (this "
-                  "element's type is not a fixed-width signed integer)");
+      Report(Loc,
+             "undetermined: " +
+                 projectedSentence(declineSpan(
+                     Context, "pair-element-not-integer-window", Read.Member,
+                     Read.Member,
+                     "this element's type is not a fixed-width signed "
+                     "integer")));
       continue;
     }
 
     int64_t Value = Read.IsFirst ? Args->first : Args->second;
+    Span.answered(declared_judgment::windowSpelling(
+        SignedWindow{Value, Value}));
     recordRefinedWindow(Read.Member->getSourceRange(),
                         SignedWindow{Value, Value},
                         MemberType.getAsString());
@@ -422,25 +443,50 @@ void checkStructuredBindings(
     if (MapBindings.contains(Read.Binding))
       continue;
 
+    // The anchor for this Read's own span/decline calls — the pair
+    // variable's own initializer, the same expression pairLiteralArgsOf
+    // reads. A DecompositionDecl always carries one ([dcl.struct.bind]);
+    // this reads it once rather than re-deriving it at every call below.
+    const clang::Expr *Anchor = Read.PairVar->getAnyInitializer();
+
+    // The DISPATCH seam for this reader's own answer about Read,
+    // mirroring ChronoInstant.cpp's checkChronoInstants: opened per
+    // binding rather than per function, since without a span open
+    // declineSpan writes onto no span at all — the Reports below then
+    // reported an undetermined whose trace carried no declined span, a
+    // reported undetermined always naming a blocking construct that
+    // this span is where it gets written down.
+    SpanScope Span("pair-construction", Anchor);
     clang::SourceLocation Loc = Read.Binding->getLocation();
 
     std::optional<std::pair<int64_t, int64_t>> Args =
         pairLiteralArgsOf(*Read.PairVar);
     if (!Args) {
-      Report(Loc, "undetermined: pair-construction-not-derived (the "
-                  "pair's own declaration is not a two-literal-argument "
-                  "construction)");
+      Report(Loc,
+             "undetermined: " +
+                 projectedSentence(declineSpan(
+                     Context, "pair-construction-not-derived", Anchor,
+                     Anchor,
+                     "the pair's own declaration is not a "
+                     "two-literal-argument construction")));
       continue;
     }
 
     clang::QualType BindingType = Read.Binding->getType();
     if (!signedIntegerWindow(Context, BindingType)) {
-      Report(Loc, "undetermined: pair-element-not-integer-window (this "
-                  "element's type is not a fixed-width signed integer)");
+      Report(Loc,
+             "undetermined: " +
+                 projectedSentence(declineSpan(
+                     Context, "pair-element-not-integer-window", Anchor,
+                     Anchor,
+                     "this element's type is not a fixed-width signed "
+                     "integer")));
       continue;
     }
 
     int64_t Value = Read.Index == 0 ? Args->first : Args->second;
+    Span.answered(declared_judgment::windowSpelling(
+        SignedWindow{Value, Value}));
     recordRefinedWindow(Read.Binding->getSourceRange(),
                         SignedWindow{Value, Value},
                         BindingType.getAsString());

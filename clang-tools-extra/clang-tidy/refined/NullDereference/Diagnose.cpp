@@ -23,7 +23,10 @@ std::string namedConstructDecline(const clang::Expr *Base) {
   // templates, read through the CXXOperatorCallExpr collector above
   // when the field itself is the operator*/operator-> receiver.
   if (const auto *Member = clang::dyn_cast<clang::MemberExpr>(Peeled)) {
-    if (isSmartPointerRecord(Member->getType()->getAsCXXRecordDecl()))
+    if (isSmartPointerRecord(Member->getType()
+                                 .getCanonicalType()
+                                 .getNonReferenceType()
+                                 ->getAsCXXRecordDecl()))
       return "undetermined: null-state-through-smart-pointer-not-derived";
   }
 
@@ -31,7 +34,10 @@ std::string namedConstructDecline(const clang::Expr *Base) {
   // std::weak_ptr local/parameter, reached through the
   // CXXOperatorCallExpr collector above: the object argument of a
   // recognized smart-pointer operator*()/operator->() call.
-  if (isSmartPointerRecord(Peeled->getType()->getAsCXXRecordDecl()))
+  if (isSmartPointerRecord(Peeled->getType()
+                               .getCanonicalType()
+                               .getNonReferenceType()
+                               ->getAsCXXRecordDecl()))
     return "undetermined: null-state-through-smart-pointer-not-derived";
 
   if (const auto *Op = clang::dyn_cast<clang::BinaryOperator>(Peeled))

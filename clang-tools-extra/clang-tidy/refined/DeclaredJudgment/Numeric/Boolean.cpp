@@ -1,6 +1,8 @@
 #include "DeclaredJudgment/Numeric/Boolean.h"
 #include "DeclaredJudgment/FlowFacts/SingleAssignment.h"
+#include "DeclaredJudgment/FlowFacts/SwitchArms.h"
 #include "DeclaredJudgment/Numeric/FloatTransfer.h"
+#include "clang/AST/Stmt.h"
 #include "WindowNarrowing.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/DeclCXX.h"
@@ -111,6 +113,70 @@ std::optional<bool> guardProvesBool(const clang::Expr *Cond,
     if (Ref->getDecl() == Var)
       return CondTruth;
   return std::nullopt;
+}
+
+/// What the enclosing switch arms pin a bool NAME to. [stmt.switch]:
+/// "If one of the case constants has the same value as the condition,
+/// control is passed to the statement following the matched case
+/// label. If no case constant matches the condition, and if there is a
+/// default label, control passes to the statement labeled by the
+/// default label" (specifications/cpp/source/statements.tex 486-493).
+/// So inside a case arm on `switch (name)` the name holds one of
+/// exactly that arm's label values, and inside the default arm it
+/// holds none of the listed ones. Over bool's own
+/// two points ([basic.fundamental]: "Values of type bool are either
+/// true or false", promoted to 0 and 1 by [conv.prom],
+/// specifications/cpp/source/expressions.tex 980-984) that leaves at
+/// most those two members, so the answer
+/// is an exact set — {1} inside `case true:`, {0} inside `case false:`,
+/// and an empty set when the arms jointly exclude everything (a dead
+/// arm, which owes no window claim).
+std::optional<SignedWindow> caseArmWindow(clang::ASTContext &Context,
+                                          const ConstructionSite &Site,
+                                          const clang::ValueDecl *Var) {
+  std::vector<int64_t> Members{0, 1};
+  bool Pinned = false;
+  for (const CaseArmContext &Arm : Site.EnclosingCaseArms) {
+    if (!Arm.Valid || !Arm.SwitchCond || !Arm.Switch)
+      continue;
+    const auto *Ref = clang::dyn_cast_or_null<clang::DeclRefExpr>(
+        peelToBool(Arm.SwitchCond));
+    if (!Ref || Ref->getDecl() != Var)
+      continue;
+    std::vector<int64_t> Kept;
+    if (!Arm.IsDefault) {
+      for (int64_t Member : Members)
+        if (std::find(Arm.LabelValues.begin(), Arm.LabelValues.end(), Member) !=
+            Arm.LabelValues.end())
+          Kept.push_back(Member);
+    } else {
+      // The default arm excludes every LISTED label of its own switch.
+      for (int64_t Member : Members) {
+        bool Listed = false;
+        for (const clang::SwitchCase *Case = Arm.Switch->getSwitchCaseList();
+             Case; Case = Case->getNextSwitchCase()) {
+          const auto *Labeled = clang::dyn_cast<clang::CaseStmt>(Case);
+          if (!Labeled || Labeled->getRHS())
+            continue;
+          if (std::optional<int64_t> Value =
+                  caseLabelValue(Context, Labeled->getLHS()))
+            if (*Value == Member) {
+              Listed = true;
+              break;
+            }
+        }
+        if (!Listed)
+          Kept.push_back(Member);
+      }
+    }
+    Members = std::move(Kept);
+    Pinned = true;
+  }
+  if (!Pinned)
+    return std::nullopt;
+  int64_t Lo = Members.empty() ? 1 : Members.front();
+  int64_t Hi = Members.empty() ? 0 : Members.back();
+  return SignedWindow{Lo, Hi, Members};
 }
 
 } // namespace
@@ -355,6 +421,17 @@ booleanWindow(clang::ASTContext &Context, const ConstructionSite &Site,
       if (std::optional<bool> Proved =
               guardProvesBool(Fact.Cond, Var, Fact.Truth))
         return onePoint(*Proved);
+    // An enclosing switch ARM decides the name exactly as a guard does.
+    // [stmt.switch]: control transfers to the label whose constant
+    // matches the promoted condition, so inside `case true:` on
+    // `switch (b)` the value of b is that label's own — {true} — and
+    // inside `case false:` it is {false}. The integer path
+    // (FlowFacts/FlowingWindow.cpp's flowingWindow) already reads these
+    // arms; this ladder answered before it and returned the whole sort,
+    // so a name the arm pinned to one value was refused against a
+    // one-point declared set.
+    if (std::optional<SignedWindow> FromArm = caseArmWindow(Context, Site, Var))
+      return *FromArm;
     if (Var->isLocalVarDecl() && !clang::isa<clang::ParmVarDecl>(Var) &&
         Var->hasInit() && Site.Body &&
         isSingleAssignmentLocal(*Var, *Site.Body))

@@ -36,6 +36,14 @@ class FunctionDecl;
 
 namespace clang::tidy::refined {
 
+/// Also reads `weekday::c_encoding()` ([time.cal.wd]: "Returns: wd_"),
+/// whose window is the stored `unsigned char`'s own range — NOT the
+/// [0, 6] the weekday's `ok()` predicate tests, which the constructor
+/// does not enforce. A guard or a switch over the encoding narrows that
+/// window the same way any other integer window narrows. A non-fixed-
+/// width encoding type names "chrono-weekday-encoding-rep-not-fixed-
+/// width".
+///
 /// Report(Loc, Message) is called once per recognized
 /// `std::chrono::system_clock::now()` (or sibling clock's `now()`)
 /// call — always undetermined, naming "clock-read-is-live" (the value

@@ -1,6 +1,7 @@
 #include "DeclaredJudgment/Diagnose.h"
 #include "clang/AST/Expr.h"
 #include "clang/AST/ExprCXX.h"
+#include "clang/Lex/Lexer.h"
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/Support/Casting.h"
@@ -36,8 +37,21 @@ declaredLengthWindow(const std::vector<DeclaredConstraint> &Constraints) {
 std::string windowSpelling(const SignedWindow &Window) {
   if (Window.Lo == Window.Hi)
     return "{" + std::to_string(Window.Lo) + "}";
-  return "[" + std::to_string(Window.Lo) + ", " + std::to_string(Window.Hi) +
-         "]";
+  std::string Spelling =
+      "[" + std::to_string(Window.Lo) + ", " + std::to_string(Window.Hi) + "]";
+  // An inequality guard left holes in the interval. The set is the
+  // interval MINUS those values, and spelling the bare interval would
+  // name a wider set than the one derived.
+  if (!Window.Excluded.empty()) {
+    Spelling += " \\ {";
+    for (std::size_t I = 0; I < Window.Excluded.size(); ++I) {
+      if (I != 0)
+        Spelling += ", ";
+      Spelling += std::to_string(Window.Excluded[I]);
+    }
+    Spelling += "}";
+  }
+  return Spelling;
 }
 
 std::string declaredTypeName(const DeclaredRefinement &Declared) {
@@ -45,6 +59,25 @@ std::string declaredTypeName(const DeclaredRefinement &Declared) {
   std::transform(Name.begin(), Name.end(), Name.begin(),
                  [](unsigned char C) { return std::tolower(C); });
   return Name;
+}
+
+std::string declaredAliasName(const DeclaredRefinement &Declared) {
+  return Declared.AliasName;
+}
+
+std::string flowingExprSpelling(clang::ASTContext &Context,
+                                const clang::Expr *E) {
+  if (!E)
+    return "the value";
+  clang::SourceManager &SM = Context.getSourceManager();
+  clang::CharSourceRange Range =
+      clang::CharSourceRange::getTokenRange(E->getSourceRange());
+  bool Invalid = false;
+  llvm::StringRef Text =
+      clang::Lexer::getSourceText(Range, SM, Context.getLangOpts(), &Invalid);
+  if (Invalid || Text.empty())
+    return "the value";
+  return Text.str();
 }
 
 std::string exactSetSpelling(const std::vector<int64_t> &Values) {
@@ -146,6 +179,18 @@ std::string floatWindowSpelling(const FloatWindow &Window) {
     return "{" + floatEndpointSpelling(Window.Lo) + "}";
   return "[" + floatEndpointSpelling(Window.Lo) + ", " +
          floatEndpointSpelling(Window.Hi) + "]";
+}
+
+std::string valueOutOfRangeSentence(clang::ASTContext &Context,
+                                    const clang::Expr *Value,
+                                    const DeclaredRefinement &Declared,
+                                    const std::string &ValueSpelling,
+                                    const std::string &DeclaredSpelling) {
+  return "declared-refinement-value-out-of-range: " +
+         flowingExprSpelling(Context, Value) + " is " + ValueSpelling + "; " +
+         declaredAliasName(Declared) + " admits " + DeclaredSpelling +
+         " (a decided defect, not an open question — both the value and the "
+         "declared set are compile-time constants)";
 }
 
 } // namespace declared_judgment

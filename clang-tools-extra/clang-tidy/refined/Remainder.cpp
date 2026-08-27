@@ -1,4 +1,6 @@
 #include "Remainder.h"
+#include "DeclaredJudgment/Diagnose.h"
+#include "DerivationTrace.h"
 #include "KernelSeam.h"
 #include "RefinedWindows.h"
 #include "WindowNarrowing.h"
@@ -197,6 +199,15 @@ void checkRemainders(
   Collector.TraverseStmt(Function->getBody());
 
   for (const RemainderSite &Found : Collector.Sites) {
+    // The DISPATCH seam for this reader's own answer about Found,
+    // mirroring GuardedDivide.cpp's checkGuardedDivides: opened per
+    // remainder site rather than per function, since without a span
+    // open declineSpan writes onto no span at all — the two
+    // division-by-a-window-admitting-zero Reports below then reported
+    // an undetermined whose trace carried no declined span, a reported
+    // undetermined always naming a blocking construct that this span
+    // is where it gets written down.
+    SpanScope Span("remainder", Found.Site);
     clang::SourceLocation Loc = Found.Site->getBeginLoc();
 
     // The same two-path zero-exclusion GuardedDivide.cpp reads: an
@@ -215,8 +226,14 @@ void checkRemainders(
     bool Guarded =
         hasDominatingZeroGuard(Body, Found.Site, Found.Divisor);
     if (!Guarded && !NarrowedByEnclosure) {
-      Report(Loc, "undetermined: division-by-a-window-admitting-zero (no "
-                  "dominating guard excludes 0 from the divisor's window)");
+      Report(Loc,
+             "undetermined: " +
+                 projectedSentence(declineSpan(
+                     Function->getASTContext(),
+                     "division-by-a-window-admitting-zero", Found.Site,
+                     Found.Site->getRHS(),
+                     "no dominating guard excludes 0 from the divisor's "
+                     "window")));
       continue;
     }
 
@@ -253,8 +270,14 @@ void checkRemainders(
       continue;
     }
     if (Answer->find(R"("disjoint":true)") == std::string::npos) {
-      Report(Loc, "undetermined: division-by-a-window-admitting-zero (the "
-                  "kernel did not confirm the guarded window excludes 0)");
+      Report(Loc,
+             "undetermined: " +
+                 projectedSentence(declineSpan(
+                     Function->getASTContext(),
+                     "division-by-a-window-admitting-zero", Found.Site,
+                     Found.Site->getRHS(),
+                     "the kernel did not confirm the guarded window "
+                     "excludes 0")));
       continue;
     }
 
@@ -274,6 +297,7 @@ void checkRemainders(
 
     SignedWindow Derived =
         derivedRemainderWindow(*Found.DividendWindow, ZeroExcludedDivisorWindow);
+    Span.answered(declared_judgment::windowSpelling(Derived));
     recordRefinedWindow(Found.Site->getSourceRange(), Derived,
                         Found.Site->getType().getAsString());
   }

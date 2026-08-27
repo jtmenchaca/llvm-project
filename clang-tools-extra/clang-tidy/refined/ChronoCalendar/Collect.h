@@ -16,6 +16,7 @@ namespace clang {
 class BinaryOperator;
 class CallExpr;
 class CXXConstructExpr;
+class CXXMemberCallExpr;
 class CXXOperatorCallExpr;
 class Expr;
 class FunctionDecl;
@@ -60,12 +61,45 @@ public:
   /// two different spellings).
   bool VisitCallExpr(clang::CallExpr *Call);
 
+  /// `.ok()` on a year_month_day — the observer
+  /// [time.cal.ymd.members] provides for asking whether a constructed
+  /// date is a real calendar date. Records the receiver so
+  /// markObservedValidity below can clear the matching construction's
+  /// own report: a date whose validity the program itself reads back
+  /// is being used as specified, not defectively.
+  bool VisitCXXMemberCallExpr(clang::CXXMemberCallExpr *Call);
+
+  /// Sets ValidityObserved on every recorded Ymd whose construction an
+  /// `.ok()` call read back. Called once after the walk, since a
+  /// `.ok()` on a LOCAL can be visited before or after the VarDecl
+  /// whose initializer produced the construction — resolving the match
+  /// at the end makes the reading order-independent.
+  void markObservedValidity();
+
+  /// Sets FailureObserved on every recorded parse call whose STREAM a
+  /// failure-state observer read back — `in.fail()`, `!in`, `in.good()`,
+  /// `in.rdstate()`. Called once after the walk for the same
+  /// order-independence reason markObservedValidity is: the observer may
+  /// be visited before or after the parse site on the same stream.
+  void markObservedFailures();
+
   std::vector<LiteralYmd> Ymds;
   std::vector<LiteralShift> Shifts;
   std::vector<LiteralYmd> Weekdays;
   std::vector<ParseCallFound> ParseCalls;
 
 private:
+  /// Every expression an `.ok()` call was made on, peeled to the
+  /// construction it names (through a local's own initializer).
+  std::vector<const clang::Expr *> ValidityReads;
+
+  /// Every stream VarDecl whose own failure state an observer read.
+  std::vector<const clang::VarDecl *> FailureReads;
+
+  /// Records Stream as failure-observed when E peels to a named stream
+  /// variable. Shared by the member-call observers (`in.fail()`) and the
+  /// `!in` operator spelling.
+  void noteFailureRead(const clang::Expr *E);
   static bool isInStdChronoNamespace(const clang::FunctionDecl *FD);
   bool visitPossibleWeekday(const clang::Expr *E);
   void visitAddition(const clang::Expr *Whole, const clang::Expr *LHS,

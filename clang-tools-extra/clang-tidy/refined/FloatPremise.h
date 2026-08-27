@@ -50,6 +50,7 @@
 #ifndef LLVM_CLANG_TOOLS_EXTRA_REFINED_FLOATPREMISE_H
 #define LLVM_CLANG_TOOLS_EXTRA_REFINED_FLOATPREMISE_H
 
+#include "clang/AST/Decl.h"
 #include "clang/Basic/SourceLocation.h"
 #include "llvm/ADT/StringRef.h"
 #include <functional>
@@ -147,8 +148,13 @@ void recordRefinedFloatWindow(clang::SourceRange Range,
 /// `<`/`>` guard is therefore NaN-excluding by IEEE 754's own ordering
 /// rule, not by an extra check this function performs — reading the
 /// bound is all that is needed once the comparison is known true.
+/// Param is a VarDecl rather than a ParmVarDecl because a guard states
+/// the identical bound about a LOCAL — `computed <= 150.0` says of
+/// `computed` exactly what `a <= 150.0` says of a parameter — and
+/// guardedFloatLocalWindow below reads the same table. Every existing
+/// parameter caller passes unchanged (ParmVarDecl IS-A VarDecl).
 bool applyFloatComparisonBound(const clang::Expr *Cond,
-                                const clang::ParmVarDecl *Param,
+                                const clang::VarDecl *Param,
                                 FloatWindow &Window);
 
 /// The window a THEN-branch condition proves for Param, peeling `&&`
@@ -156,7 +162,7 @@ bool applyFloatComparisonBound(const clang::Expr *Cond,
 /// float-sort restatement, folding every `&&`-joined leaf through
 /// applyFloatComparisonBound rather than requiring a single comparison.
 bool narrowFloatWindowByCondition(const clang::Expr *Cond,
-                                   const clang::ParmVarDecl *Param,
+                                   const clang::VarDecl *Param,
                                    FloatWindow &Window);
 
 /// Derives Param's FloatWindow from EnclosingConditions — every `if`
@@ -183,6 +189,29 @@ guardedFloatParamWindow(const clang::ParmVarDecl *Param,
                          const std::vector<const clang::Expr *>
                              &EnclosingConditions);
 
+/// The window a two-sided enclosing guard proves for a LOCAL double/float
+/// VarDecl, independent of where the local's value came from.
+///
+/// The finite-both-sides gate this shares with guardedFloatParamWindow
+/// carries a second, heavier duty here. A local's value is decided by its
+/// initializer, so when that initializer went unread the set the local
+/// ranges over is UNKNOWN, and a guard — which only REMOVES values —
+/// cannot turn unknown into a derived set by moving ONE bound. A
+/// TWO-sided guard is not that operation: `if (computed >= 0 && computed
+/// <= 150)` encloses the value outright, since [stmt.if] makes both
+/// conjuncts true throughout the taken branch, so the value lies in
+/// [0, 150] whatever the initializer computed. IEEE 754's ordering rule
+/// (every ordering comparison is false on NaN) is what additionally makes
+/// that enclosure NaN- and infinity-free, hence finite.
+///
+/// std::nullopt when the guards leave either bound at an infinity — a
+/// one-sided guard over an unread base states nothing this unit can
+/// serve — or when they empty the window.
+std::optional<FloatWindow>
+guardedFloatLocalWindow(const clang::VarDecl *Local,
+                         const std::vector<const clang::Expr *>
+                             &EnclosingConditions);
+
 /// One binary arithmetic operand's FloatWindow: a float or integer
 /// literal read directly, a local double/float VarDecl's window at
 /// this use site (the straight-line-plus-one-if derivation, which
@@ -191,12 +220,17 @@ guardedFloatParamWindow(const clang::ParmVarDecl *Param,
 /// FloatPremise.cpp's assignedFloatValueWindow), or a bare ParmVarDecl
 /// dominated by a two-sided enclosing guard (guardedFloatParamWindow,
 /// against EnclosingConditions — every `if` condition whose
-/// THEN-branch encloses this operand's own use site). Returns
+/// THEN-branch encloses this operand's own use site). A LOCAL whose
+/// value-origin the straight-line reader could NOT derive falls last to
+/// guardedFloatLocalWindow, which answers only when a two-sided
+/// enclosing guard states the set outright (see its own doc for why a
+/// complete enclosure needs nothing from the unread initializer, and
+/// why a one-sided one is not such a claim). Returns
 /// std::nullopt for anything else (a call result read as THIS
 /// operand directly, rather than through a local var's initializer; a
-/// field access; an unguarded or one-sided-guarded bare parameter;
-/// ...) — the caller declines the whole derivation rather than guess
-/// at an unread shape.
+/// field access; an unguarded or one-sided-guarded bare parameter or
+/// local; ...) — the caller declines the whole derivation rather than
+/// guess at an unread shape.
 /// Exposed (moved out of FloatPremise.cpp's own anonymous namespace)
 /// so a second consumer — the fact exporter, deriving a function's
 /// return window rather than reporting a diagnostic — can read the

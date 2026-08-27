@@ -11,6 +11,7 @@
 #include "ChronoCalendar/LiteralYmd.h"
 #include "ChronoCalendar/Ok.h"
 #include "ChronoCalendar/Parse.h"
+#include "DerivationTrace.h"
 #include "KernelSeam.h"
 #include "RefinedWindows.h"
 #include "clang/AST/Decl.h"
@@ -31,6 +32,8 @@ void checkChronoCalendars(
 
   ChronoCalendarCollector Collector;
   Collector.TraverseStmt(Function->getBody());
+  Collector.markObservedValidity();
+  Collector.markObservedFailures();
 
   // date.2: construction and validity. Fully local — no kernel ask —
   // since [time.cal.day]/[time.cal.month]/[time.cal.year]'s ok()
@@ -38,6 +41,16 @@ void checkChronoCalendars(
   // three known integers.
   for (const LiteralYmd &Ymd : Collector.Ymds) {
     clang::SourceLocation Loc = Ymd.ConstructExpr->getBeginLoc();
+    // A construction whose validity the program READS BACK through
+    // `.ok()` carries no error here. [time.cal.ymd.members]'s
+    // three-argument constructor is noexcept and its \effects clause
+    // initializes y_/m_/d_ with no validation, so building an
+    // out-of-range date is well-defined; `ok()` is the observer the
+    // standard supplies for asking about it. Reporting the
+    // construction would refuse a program that uses the type exactly
+    // as specified.
+    if (Ymd.ValidityObserved)
+      continue;
     if (!ymdOk(Ymd.Year, Ymd.Month, Ymd.Day)) {
       Report(Loc, "invalid-calendar-date: year_month_day{" +
                       std::to_string(Ymd.Year) + "," +
@@ -188,14 +201,51 @@ void checkChronoCalendars(
   // does. Only a non-literal SOURCE (the stream's own text is not
   // readable from the AST) stays a genuine runtime remainder.
   for (const ParseCallFound &Found : Collector.ParseCalls) {
+    // The DISPATCH seam for this reader's own answer about Found,
+    // mirroring ChronoInstant.cpp's checkChronoInstants: opened per
+    // parse call rather than per function, since without a span open
+    // declineSpan writes onto no span at all — the
+    // parse-source-not-literal Report below then reported an
+    // undetermined whose trace carried no declined span, a reported
+    // undetermined always naming a blocking construct that this span
+    // is where it gets written down.
+    SpanScope Span("chrono-calendar-parse", Found.Expr);
     clang::SourceLocation Loc = Found.Expr->getBeginLoc();
+    // ROUND TRIP: the stream's text was PRODUCED by a std::format call
+    // whose own chrono-format spec is the very one this parse consumes.
+    // The parse then succeeds by construction, with no literal text
+    // needed on either side — [time.format.spec] states what each
+    // specifier emits, [time.parse.spec] states what the same flag
+    // consumes, and every non-flag character passes through both
+    // unchanged, so the scan matches field for field and leaves nothing
+    // over. [time.parse]'s own failbit clause cannot fire.
+    //
+    // Checked BEFORE the not-a-literal decline below, which is the
+    // honest verdict only for a source this walk can say nothing about
+    // — and a format-produced source is one it can say everything
+    // about.
+    if (!Found.ProducingFormatStr.empty() &&
+        chronoSpecOfFormatString(Found.ProducingFormatStr) ==
+            Found.FormatStr) {
+      // A format string naming a flag outside the transcribed ISO
+      // subset still round-trips — the emit/consume pairing is stated
+      // per-flag by the two clauses and holds for every flag, not only
+      // the ones scanIsoSubsetFormat reads digits for. Nothing further
+      // to decide, and nothing to report: determined, the same
+      // silent-on-success shape a valid literal parse takes.
+      continue;
+    }
+
     if (!Found.SourceIsLiteral) {
       Report(Loc,
-             "undetermined: parse-source-not-literal (the format string "
-             "is a compile-time constant, but the stream's own source "
-             "text could not be traced to a literal-initialized "
-             "std::istringstream, so the value being parsed is not "
-             "read from the AST)");
+             "undetermined: " +
+                 projectedSentence(declineSpan(
+                     Function->getASTContext(), "parse-source-not-literal",
+                     Found.Expr, Found.Expr,
+                     "the format string is a compile-time constant, but "
+                     "the stream's own source text could not be traced "
+                     "to a literal-initialized std::istringstream, so "
+                     "the value being parsed is not read from the AST")));
       continue;
     }
 
@@ -215,6 +265,18 @@ void checkChronoCalendars(
     }
 
     if (Result.Outcome == ParseOutcome::FormatMismatch) {
+      // A parse whose failure the program READS BACK carries no error
+      // here. [time.parse]p"failure" makes the mismatched parse call
+      // `setstate(ios_base::failbit)` — a well-defined outcome, not
+      // undefined behavior — and [ios.base] supplies fail()/good()/
+      // rdstate()/operator bool as the observers for asking about it.
+      // Reporting it would refuse a program that uses the interface
+      // exactly as specified, which is what A6.seed.boundary's own
+      // parse_invalid_fails() does: it parses unparsable text on
+      // purpose and returns in.fail(). The same reading the literal
+      // ymd rows above take for a construction whose ok() is read.
+      if (Found.FailureObserved)
+        continue;
       // [time.parse]p"failure": "If the from_stream overload fails to
       // parse everything specified by the format string... setstate
       // (ios_base::failbit) is called" — both the literal source and

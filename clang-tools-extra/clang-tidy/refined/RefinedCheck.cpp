@@ -131,6 +131,28 @@ void RefinedCheck::registerMatchers(MatchFinder *Finder) {
 }
 
 void RefinedCheck::check(const MatchFinder::MatchResult &Result) {
+  // The TraceVerdict option installs the trace for the whole walk. Every
+  // dispatch seam's SpanScope reads it; unset, activeTrace() stays null
+  // and each scope is one null test. `<path>:<line>` — the path names
+  // the position the trace explains and the line scopes which spans are
+  // recorded; a bare line number is accepted and scopes to the main
+  // file.
+  if (!TraceVerdict.empty() && !Trace) {
+    llvm::StringRef Spec(TraceVerdict);
+    llvm::StringRef LineText = Spec;
+    std::size_t Colon = Spec.rfind(':');
+    if (Colon != llvm::StringRef::npos)
+      LineText = Spec.substr(Colon + 1);
+    unsigned Line = 0;
+    if (!LineText.getAsInteger(10, Line))
+      // Timing rides the SAME spans: passed together with TraceVerdict,
+      // every span carries durationNs; TraceVerdict alone leaves the
+      // field absent.
+      Trace = std::make_unique<DerivationTrace>(*Result.Context, TraceVerdict,
+                                                Line, Timing);
+  }
+  ActiveTrace Installed(Trace.get());
+
   if (const auto *TU =
           Result.Nodes.getNodeAs<TranslationUnitDecl>("refined-tu")) {
     checkBandPremises(Result.Context->getLangOpts());
@@ -305,10 +327,18 @@ void RefinedCheck::storeOptions(ClangTidyOptions::OptionMap &Opts) {
   Options.store(Opts, "FactExportPath", FactExportPath);
   Options.store(Opts, "FactExportCalls", FactExportCalls);
   Options.store(Opts, "ProjectRoot", ProjectRoot);
+  Options.store(Opts, "TraceVerdict", TraceVerdict);
   Options.store(Opts, "Timing", Timing);
 }
 
 void RefinedCheck::onEndOfTranslationUnit() {
+  // The explained position's trace, schema-valid, to stderr — one JSON
+  // document, so a caller reads it whole without parsing diagnostics.
+  // Printed before the timing line so the two never interleave.
+  if (Trace) {
+    llvm::errs() << Trace->toJson();
+    Trace.reset();
+  }
   if (!Timing)
     return;
   // Process-wide seam totals; the sweep runs one TU per process, so

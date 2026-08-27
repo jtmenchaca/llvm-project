@@ -80,6 +80,24 @@ const clang::ValueDecl *smartPointerVar(const clang::Expr *E);
 /// to a raw `new`).
 bool isSmartPointerFactoryCall(const clang::Expr *E);
 
+/// True when E is an ELEMENT read of a sequence — `c[0]`, `c.at(0)`,
+/// `c.front()`, `c.back()` — whose construction places a
+/// std::make_shared/std::make_unique call at EVERY position. Both
+/// factory clauses ([util.smartptr.shared.create],
+/// [unique.ptr.create]) state the returned owner as freshly allocated
+/// and never null, so no position of such a container holds a null
+/// handle and the element read here is non-null.
+///
+/// Walks through a COPY construction (`std::vector<...> copy(outer)`) to
+/// the braced list underneath: [class.copy.ctor]'s memberwise copy
+/// carries the same handles, so a copy's elements are non-null exactly
+/// when the original's are.
+///
+/// smartPointerVar cannot answer this: it requires a NAME, and an
+/// element read is not one, so every such dereference reached the
+/// generic aliasing decline with no state derived.
+bool smartPointerElementIsFactoryConstructed(const clang::Expr *E);
+
 /// Peels E down through every wrapper node a class-typed initializer
 /// carries with no judgment of its own — parens, implicit casts,
 /// ExprWithCleanups (a non-trivial destructor's own full-expression
@@ -202,6 +220,20 @@ bool hasDominatingSmartPointerGuard(const clang::Stmt *Node,
 /// templates — `sp.operator->()`, the exact call `sp->field` desugars
 /// its own `->` into.
 bool isSmartPointerArrowResult(const clang::Expr *E);
+
+/// True when E, peeled of casts/parens, is a CXXOperatorCallExpr(OO_Arrow)
+/// whose receiver's own record is std::optional — `opt.operator->()`, the
+/// exact call `opt->field` desugars its own `->` into.
+///
+/// The presence question for that read belongs to OptionalNarrowing.cpp,
+/// which reads the same site with std::optional's own has_value()/
+/// operator bool() gate ([optional.observe]) and reports there. This unit
+/// would otherwise collect it anyway — the call's own RESULT TYPE is a raw
+/// pointer, which passes VisitMemberExpr's pointer-type gate — and answer
+/// its generic aliasing decline over an opaque call result, double-reading
+/// the identical dereference. The same exclusion isSmartPointerArrowResult
+/// already provides for the smart-pointer spelling of the same shape.
+bool isOptionalArrowResult(const clang::Expr *E);
 
 } // namespace null_dereference
 } // namespace clang::tidy::refined

@@ -66,7 +66,16 @@ const clang::ValueDecl *smartPointerVar(const clang::Expr *E) {
   if (!Ref)
     return nullptr;
   const auto *Var = clang::dyn_cast<clang::ValueDecl>(Ref->getDecl());
-  if (!Var || !isSmartPointerRecord(Var->getType()->getAsCXXRecordDecl()))
+  // Read the record through the NON-REFERENCE canonical type, the same
+  // spelling isOptionalArrowResult already uses. A parameter declared
+  // `const std::unique_ptr<T>& u` ([dcl.ref]) has a reference type, and
+  // getAsCXXRecordDecl() on a reference answers null — so a smart
+  // pointer taken by reference was not recognized as one at all, and
+  // every guard and state reading below it missed the name.
+  if (!Var || !isSmartPointerRecord(Var->getType()
+                                        .getCanonicalType()
+                                        .getNonReferenceType()
+                                        ->getAsCXXRecordDecl()))
     return nullptr;
   return Var;
 }
@@ -88,6 +97,81 @@ bool isSmartPointerFactoryCall(const clang::Expr *E) {
     return true;
   const llvm::StringRef Bare = simpleName(Callee);
   return Bare == "make_unique" || Bare == "make_shared";
+}
+
+bool smartPointerElementIsFactoryConstructed(const clang::Expr *E) {
+  // The container the element read names — `copy[0]`, `copy.at(0)`,
+  // `copy.front()`.
+  const clang::Expr *Bare = E->IgnoreParenImpCasts();
+  const clang::Expr *ContainerExpr = nullptr;
+  if (const auto *Sub = clang::dyn_cast<clang::CXXOperatorCallExpr>(Bare);
+      Sub && Sub->getOperator() == clang::OO_Subscript &&
+      Sub->getNumArgs() == 2)
+    ContainerExpr = Sub->getArg(0);
+  else if (const auto *Sub = clang::dyn_cast<clang::ArraySubscriptExpr>(Bare))
+    ContainerExpr = Sub->getBase();
+  else if (const auto *Member =
+               clang::dyn_cast<clang::CXXMemberCallExpr>(Bare)) {
+    const clang::CXXMethodDecl *Method = Member->getMethodDecl();
+    if (Method && Method->getIdentifier()) {
+      const llvm::StringRef Name = simpleName(Method);
+      if (Name == "at" || Name == "front" || Name == "back")
+        ContainerExpr = Member->getImplicitObjectArgument();
+    }
+  }
+  if (!ContainerExpr)
+    return false;
+
+  // Walk to the construction that filled it. A COPY construction
+  // (`std::vector<...> copy(outer)`) carries the same handles forward
+  // ([class.copy.ctor]'s memberwise copy), so the walk steps through the
+  // copied-from name to the braced list underneath.
+  const clang::Expr *Cursor = ContainerExpr;
+  for (int Steps = 0; Cursor && Steps < 12; ++Steps) {
+    Cursor = Cursor->IgnoreParenImpCasts();
+    if (const auto *Ref = clang::dyn_cast<clang::DeclRefExpr>(Cursor)) {
+      const auto *Var = clang::dyn_cast<clang::VarDecl>(Ref->getDecl());
+      if (!Var || !Var->hasInit())
+        return false;
+      Cursor = Var->getInit();
+      continue;
+    }
+    if (const auto *Cleanups = clang::dyn_cast<clang::ExprWithCleanups>(Cursor)) {
+      Cursor = Cleanups->getSubExpr();
+      continue;
+    }
+    if (const auto *Bound = clang::dyn_cast<clang::CXXBindTemporaryExpr>(Cursor)) {
+      Cursor = Bound->getSubExpr();
+      continue;
+    }
+    if (const auto *StdList =
+            clang::dyn_cast<clang::CXXStdInitializerListExpr>(Cursor)) {
+      Cursor = StdList->getSubExpr();
+      continue;
+    }
+    if (const auto *Materialize =
+            clang::dyn_cast<clang::MaterializeTemporaryExpr>(Cursor)) {
+      Cursor = Materialize->getSubExpr();
+      continue;
+    }
+    if (const auto *Construct = clang::dyn_cast<clang::CXXConstructExpr>(Cursor);
+        Construct && Construct->getNumArgs() == 1) {
+      Cursor = Construct->getArg(0);
+      continue;
+    }
+    break;
+  }
+  const auto *List =
+      clang::dyn_cast_or_null<clang::InitListExpr>(
+          Cursor ? Cursor->IgnoreParenImpCasts() : nullptr);
+  if (!List || List->getNumInits() == 0)
+    return false;
+  // EVERY position must be a factory call: one null handle among them
+  // and the element read here could be that one.
+  for (const clang::Expr *Element : List->inits())
+    if (!isSmartPointerFactoryCall(fullyPeeledSmartPointerInit(Element)))
+      return false;
+  return true;
 }
 
 const clang::Expr *fullyPeeledSmartPointerInit(const clang::Expr *E) {
@@ -324,6 +408,21 @@ bool isSmartPointerArrowResult(const clang::Expr *E) {
     return false;
   return isSmartPointerRecord(
       Call->getArg(0)->IgnoreParenImpCasts()->getType()->getAsCXXRecordDecl());
+}
+
+bool isOptionalArrowResult(const clang::Expr *E) {
+  const auto *Call = clang::dyn_cast<clang::CXXOperatorCallExpr>(
+      E->IgnoreParenImpCasts());
+  if (!Call || Call->getOperator() != clang::OO_Arrow ||
+      Call->getNumArgs() != 1)
+    return false;
+  const clang::CXXRecordDecl *Record = Call->getArg(0)
+                                           ->IgnoreParenImpCasts()
+                                           ->getType()
+                                           .getCanonicalType()
+                                           .getNonReferenceType()
+                                           ->getAsCXXRecordDecl();
+  return Record && Record->getQualifiedNameAsString() == "std::optional";
 }
 
 } // namespace null_dereference

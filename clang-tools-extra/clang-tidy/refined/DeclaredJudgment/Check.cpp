@@ -5,6 +5,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "DeclaredJudgment.h"
+#include "DeclaredJudgment/ArrayLength.h"
 #include "DeclaredJudgment/Collect.h"
 #include "DeclaredJudgment/Literal.h"
 #include "DeclaredJudgment/Numeric.h"
@@ -42,6 +43,13 @@ void checkDeclaredJudgments(
                   std::string(OptionalScalarBaseSetGoldenWire) + ")";
     Report(Match.first, Message);
   }
+
+  // A std::array<T, N> position declares its LENGTH in the type
+  // ([array.overview]: "size() == N is an invariant"), which no
+  // Validator-shaped constraint states — so the site collector below,
+  // which reads only declared refinements, never sees one and every
+  // array-length position went unjudged. This walk owns that half.
+  checkArrayLengths(Context, TU, Report);
 
   CollectedSites Collected = collectConstructionSites(Context, Seam, TU);
   for (const auto &Decline : Collected.Declines)

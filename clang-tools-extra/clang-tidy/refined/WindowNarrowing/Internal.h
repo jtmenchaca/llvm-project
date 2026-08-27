@@ -15,10 +15,12 @@
 #define LLVM_CLANG_TOOLS_EXTRA_CLANG_TIDY_REFINED_WINDOWNARROWING_INTERNAL_H
 
 #include "WindowNarrowing.h"
+#include "llvm/ADT/ArrayRef.h"
 
 namespace clang {
 class Expr;
 class ParmVarDecl;
+class ValueDecl;
 class VarDecl;
 } // namespace clang
 
@@ -48,10 +50,41 @@ void filterExactToWindow(SignedWindow &Window);
 /// std::ranges::find's own CPO
 /// operator() alike) carrying the array and the parameter among its
 /// arguments, and whose other side is `.end()` on the SAME array.
+///
+/// Also recognized: the ASSOCIATIVE spelling of the same question —
+/// `s.contains(param)`, `s.count(param)`, or `s.count(param) > 0` on a
+/// local whose braced initializer is fully known integer literals.
+/// [associative.reqmts] specifies `b.contains(k)` as "Equivalent to:
+/// return b.find(k) != b.end();" — the very shape above — and
+/// `b.count(k)` as "The number of elements with key equivalent to k".
+/// So a true test proves param is one of those elements: the same
+/// exact member list, proved the same way.
 /// Anything else narrows nothing.
 bool applyMembershipGuard(const clang::Expr *Cond,
                           const clang::VarDecl *Param,
                           SignedWindow &Window);
+
+/// True when EVERY leaf of Cond that bears on Param's own value is one
+/// this unit's readers can state a bound from.
+///
+/// narrowWindowByCondition returns true when it read ANY leaf, which is
+/// the right answer for narrowing (each conjunct alone is a true bound,
+/// so a partly-read `&&` still yields a correct, merely wider window).
+/// It is the wrong answer for REFUSING: a window that is wider than the
+/// guard actually proves is the checker's own ignorance, and refusing a
+/// value against it reports an error the program does not contain. A
+/// caller that turns a window into a verdict asks this first, and
+/// leaves the site undetermined when it answers false.
+///
+/// Sources names the decls Param's own value was derived from, so a
+/// guard that bounds Param WITHOUT naming it — `d < CUTOFF` where
+/// `offset_ms` came from `d` — is recognized as an unread bound rather
+/// than mistaken for an unrelated leaf.
+bool conditionFullyRead(const clang::Expr *Cond, const clang::VarDecl *Param,
+                        llvm::ArrayRef<const clang::ValueDecl *> Sources);
+
+/// True when Target's name appears anywhere in E's subtree.
+bool leafMentionsDecl(const clang::Expr *E, const clang::ValueDecl *Target);
 
 } // namespace clang::tidy::refined
 

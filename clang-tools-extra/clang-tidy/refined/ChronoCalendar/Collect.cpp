@@ -56,6 +56,11 @@ bool ChronoCalendarCollector::VisitCXXOperatorCallExpr(
       }
     }
   }
+  // `!in` — [ios.base]'s own `operator!`, which returns `fail()`. One
+  // of the failure-state observers a program uses to ask whether the
+  // parse above succeeded.
+  if (Op->getOperator() == clang::OO_Exclaim && Op->getNumArgs() == 1)
+    noteFailureRead(Op->getArg(0));
   return true;
 }
 
@@ -67,6 +72,60 @@ bool ChronoCalendarCollector::VisitCallExpr(clang::CallExpr *Call) {
     return true;
   visitParseSite(Call, Call->getArg(0), Call->getArg(1));
   return true;
+}
+
+bool ChronoCalendarCollector::VisitCXXMemberCallExpr(
+    clang::CXXMemberCallExpr *Call) {
+  const auto *Method = Call->getMethodDecl();
+  if (!Method)
+    return true;
+  // [ios.base]'s own failure-state observers. `fail()` and `good()`
+  // report the failbit [time.parse]p"failure" sets; `rdstate()` and
+  // `operator bool` hand back the state itself. A program calling one
+  // of them after a parse is asking whether that parse succeeded.
+  // `operator bool` is a CXXConversionDecl, whose name is not a simple
+  // identifier at all (simpleName answers empty for it), so it is
+  // recognized by node kind and converted-to type rather than by name.
+  if (const auto *Conversion =
+          clang::dyn_cast<clang::CXXConversionDecl>(Method)) {
+    if (Conversion->getConversionType()->isBooleanType())
+      noteFailureRead(Call->getImplicitObjectArgument());
+    return true;
+  }
+  llvm::StringRef Name = simpleName(Method);
+  if (Name == "fail" || Name == "good" || Name == "rdstate") {
+    noteFailureRead(Call->getImplicitObjectArgument());
+    return true;
+  }
+  if (Name != "ok")
+    return true;
+  if (!isStdChronoRecord(Method->getParent(), "year_month_day"))
+    return true;
+  const clang::Expr *Receiver =
+      peelToRealExpr(Call->getImplicitObjectArgument());
+  // `ymd.ok()` on a LOCAL reads the construction its own initializer
+  // performed — the same one-level initializer peel every other
+  // recognizer in this module takes for a local.
+  if (const auto *Ref = clang::dyn_cast<clang::DeclRefExpr>(Receiver)) {
+    if (const auto *Var = clang::dyn_cast<clang::VarDecl>(Ref->getDecl())) {
+      if (Var->hasInit())
+        Receiver = peelToRealExpr(Var->getInit());
+    }
+  }
+  ValidityReads.push_back(Receiver);
+  return true;
+}
+
+void ChronoCalendarCollector::markObservedValidity() {
+  for (LiteralYmd &Ymd : Ymds) {
+    const clang::Expr *Construct = peelToRealExpr(Ymd.ConstructExpr);
+    for (const clang::Expr *Read : ValidityReads) {
+      if (Read == Construct) {
+        Ymd.ValidityObserved = true;
+        break;
+      }
+    }
+  }
 }
 
 bool ChronoCalendarCollector::isInStdChronoNamespace(
@@ -112,8 +171,43 @@ void ChronoCalendarCollector::visitParseSite(const clang::Expr *Whole,
   if (!Format)
     return;
   std::optional<std::string> Source = literalStreamSource(StreamArg);
-  ParseCalls.push_back(
-      {Whole, *Format, Source.value_or(""), Source.has_value()});
+  // The stream's text may be a std::format RESULT rather than a
+  // literal. That is the round-trip shape, and it decides the parse
+  // without any literal text — see formatProducedStreamSource's own doc
+  // for the two clauses that make it decidable.
+  std::optional<std::string> Producing = formatProducedStreamSource(StreamArg);
+  ParseCalls.push_back({Whole, *Format, Source.value_or(""),
+                        Source.has_value(), StreamArg,
+                        /*FailureObserved=*/false, Producing.value_or("")});
+}
+
+/// The stream VarDecl an expression names, peeled through the casts and
+/// parens an observer call's receiver carries.
+static const clang::VarDecl *namedStreamVar(const clang::Expr *E) {
+  if (!E)
+    return nullptr;
+  const auto *Ref =
+      clang::dyn_cast<clang::DeclRefExpr>(E->IgnoreParenImpCasts());
+  return Ref ? clang::dyn_cast<clang::VarDecl>(Ref->getDecl()) : nullptr;
+}
+
+void ChronoCalendarCollector::noteFailureRead(const clang::Expr *E) {
+  if (const clang::VarDecl *Stream = namedStreamVar(E))
+    FailureReads.push_back(Stream);
+}
+
+void ChronoCalendarCollector::markObservedFailures() {
+  for (ParseCallFound &Found : ParseCalls) {
+    const clang::VarDecl *Stream = namedStreamVar(Found.StreamExpr);
+    if (!Stream)
+      continue;
+    for (const clang::VarDecl *Read : FailureReads) {
+      if (Read == Stream) {
+        Found.FailureObserved = true;
+        break;
+      }
+    }
+  }
 }
 
 } // namespace chrono_calendar

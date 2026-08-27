@@ -138,6 +138,32 @@ ParseResult scanIsoSubsetFormat(llvm::StringRef Format, llvm::StringRef Source) 
         scanDecimalField(Source, SourcePos, Spec->MaxDigits);
     if (!Value)
       return {ParseOutcome::FormatMismatch};
+    // [time.parse.spec]'s own %S row: the 2-digit default applies only
+    // "if the input time has a precision convertible to seconds";
+    // otherwise "the default width is determined by the decimal
+    // precision of the input and the field is interpreted as a long
+    // double in a fixed format", with the locale's decimal point
+    // character "if encountered". A sub-second parsable (a
+    // system_clock::time_point, whose period is finer than seconds) is
+    // exactly that second case, so a decimal point immediately
+    // following the whole-seconds run is part of THIS field, not the
+    // next literal format character. The fractional digits are consumed
+    // and discarded: this unit validates that the literal source
+    // MATCHES the literal format, and carries no time-of-day field to
+    // hold a fraction against (the same reason Hour/Minute/Second
+    // themselves feed nowhere below).
+    if (Spec->Field == ParseField::Second && SourcePos < Source.size() &&
+        Source[SourcePos] == '.') {
+      size_t AfterPoint = SourcePos + 1;
+      size_t FractionStart = AfterPoint;
+      while (AfterPoint < Source.size() && llvm::isDigit(Source[AfterPoint]))
+        ++AfterPoint;
+      // A decimal point with no digit after it is not a fixed-format
+      // fractional field — the point stays unconsumed and the format's
+      // own next character decides the match, as for any other literal.
+      if (AfterPoint > FractionStart)
+        SourcePos = AfterPoint;
+    }
     switch (Spec->Field) {
     case ParseField::Year:
       Result.HasYear = true;
@@ -176,22 +202,93 @@ std::optional<std::string> literalFormatString(const clang::Expr *E) {
   return stringLiteralThroughConversion(E);
 }
 
-std::optional<std::string> literalStreamSource(const clang::Expr *StreamExpr) {
+/// The expression an istringstream local was constructed FROM — the
+/// first constructor argument of a local `std::istringstream in{...}`,
+/// peeled the same way literalStreamSource peels it. nullptr for every
+/// other stream shape (a parameter stream, a stream reused after a
+/// prior write, a non-local).
+static const clang::Expr *streamSourceExpr(const clang::Expr *StreamExpr) {
   const clang::Expr *Peeled = peelToRealExpr(StreamExpr);
   const auto *Ref = clang::dyn_cast<clang::DeclRefExpr>(Peeled);
   if (!Ref)
-    return std::nullopt;
+    return nullptr;
   const auto *Var = clang::dyn_cast<clang::VarDecl>(Ref->getDecl());
   if (!Var || !Var->isLocalVarDecl() || !Var->getInit())
-    return std::nullopt;
-
+    return nullptr;
   const clang::Expr *Init = peelToRealExpr(Var->getInit());
   const auto *Construct = clang::dyn_cast<clang::CXXConstructExpr>(Init);
   if (!Construct || Construct->getNumArgs() < 1)
-    return std::nullopt;
+    return nullptr;
   if (!isStdIstringstreamRecord(Construct->getConstructor()->getParent()))
+    return nullptr;
+  return Construct->getArg(0);
+}
+
+std::optional<std::string> literalStreamSource(const clang::Expr *StreamExpr) {
+  const clang::Expr *Source = streamSourceExpr(StreamExpr);
+  return Source ? stringLiteralThroughConversion(Source) : std::nullopt;
+}
+
+/// True when Callee names the free function `std::format`
+/// ([format.functions]) — isInStdNamespace() rather than a hand-rolled
+/// DeclContext name check, since libc++ declares every std:: entity
+/// inside the inline namespace `std::__1`. The same test
+/// IsoDatetimeOutput.cpp's own namesStdFormat makes, duplicated here
+/// rather than depended on (that unit exports no header for it, this
+/// file's own stated duplicate-the-small-helper convention).
+static bool namesStdFormatCallee(const clang::FunctionDecl *Callee) {
+  return Callee && Callee->getIdentifier() &&
+         Callee->getName() == "format" && Callee->isInStdNamespace();
+}
+
+std::string chronoSpecOfFormatString(llvm::StringRef FormatText) {
+  // `{:` spec `}` and nothing else — one replacement field, no arg-id,
+  // no surrounding literal text ([format.string.general]'s own
+  // replacement-field grammar).
+  if (!FormatText.starts_with("{:") || !FormatText.ends_with("}"))
+    return {};
+  llvm::StringRef Spec =
+      FormatText.drop_front(2).drop_back(1);
+  // A nested `{` or `}` is a second field or an escaped brace, neither
+  // of which is the single-field shape this reads.
+  if (Spec.contains('{') || Spec.contains('}'))
+    return {};
+  return Spec.str();
+}
+
+std::optional<std::string>
+formatProducedStreamSource(const clang::Expr *StreamExpr) {
+  const clang::Expr *Source = streamSourceExpr(StreamExpr);
+  if (!Source)
     return std::nullopt;
-  return stringLiteralThroughConversion(Construct->getArg(0));
+  // The istringstream's argument is the std::string a `std::format`
+  // call produced — either written inline, or bound to a local first
+  // (`std::string text = std::format(...); std::istringstream in{text};`
+  // — A6.edge.json's own spelling). One level into that local's own
+  // initializer is read, the same single hop every other reader in this
+  // tree takes for a name standing in for its initializer.
+  const clang::Expr *Producer = peelToRealExpr(Source);
+  if (const auto *Ref = clang::dyn_cast<clang::DeclRefExpr>(Producer)) {
+    const auto *Var = clang::dyn_cast<clang::VarDecl>(Ref->getDecl());
+    if (!Var || !Var->isLocalVarDecl() || !Var->getInit())
+      return std::nullopt;
+    Producer = peelToRealExpr(Var->getInit());
+  }
+  // A `std::string` constructed FROM the format call wraps it in one
+  // more CXXConstructExpr; std::format already returns a std::string
+  // ([format.functions]), so that construct is the copy/move and its
+  // sole argument is the call itself.
+  if (const auto *Construct =
+          clang::dyn_cast<clang::CXXConstructExpr>(Producer))
+    if (Construct->getNumArgs() >= 1)
+      Producer = peelToRealExpr(Construct->getArg(0));
+  const auto *Call = clang::dyn_cast<clang::CallExpr>(Producer);
+  if (!Call || Call->getNumArgs() < 1)
+    return std::nullopt;
+  if (!namesStdFormatCallee(
+          clang::dyn_cast_or_null<clang::FunctionDecl>(Call->getCalleeDecl())))
+    return std::nullopt;
+  return literalFormatString(Call->getArg(0));
 }
 
 } // namespace chrono_calendar
